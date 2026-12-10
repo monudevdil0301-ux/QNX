@@ -1,0 +1,15 @@
+# Compiled binaries & object files
+*.exe
+*.o
+*.out
+*.so
+*.dll
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
