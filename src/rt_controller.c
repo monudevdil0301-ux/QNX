@@ -1,8 +1,9 @@
 /**
  * @file rt_controller.c
- * @brief Production Hard Real-Time 1 kHz Kinematic & Safety Loop for NeuroSurg-RT.
- * Integrates RCM kinematics, EndoWrist cable-coupling, Raven-II step-clipping,
- * CiA 402 drive state management, and Hardware Abstraction Layer (HAL).
+ * @brief Periodic Control Loop for NeuroSurg-RT.
+ * Uses QNX SCHED_FIFO + clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME) on QNX 8.0,
+ * and Windows high-resolution QPC/waitable timer (HOST_BEST_EFFORT) on Windows.
+ * Integrates bounded command queue, independent safety supervisor, and RCM kinematics.
  */
 
 #include <stdio.h>
@@ -13,47 +14,14 @@
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <string.h>
 #include "common.h"
 #include "rcm_kinematics.h"
 #include "safety_filters.h"
+#include "safety_supervisor.h"
 #include "cia402.h"
 #include "state_table.h"
 #include "hal_robot.h"
-
-extern system_telemetry_t g_telemetry;
-extern qnx_state_table_t g_state_table;
-
-/* Global Real-Time Robotic Subsystems */
-safety_filter_state_t g_safety_filter;
-cable_coupling_t      g_coupling;
-cia402_drive_t        g_drive;
-trocar_rcm_t          g_trocar = {
-    .position = { .x = 0.0, .y = 0.0, .z = 0.0 }, /* Patient trocar pivot origin */
-    .normal   = { .x = 0.0, .y = 0.0, .z = 1.0 },
-    .max_rcm_error_mm = 3.0
-};
-
-/* Commanded Setpoint & Interactive Surgical Modes */
-vec3_t g_target_cartesian = { .x = 0.0, .y = 0.0, .z = 120.0 };
-double g_target_gripper_rad = 0.35;
-int    g_surgical_mode = 0; /* 0: Manual Teleop/Jog, 1: Incision, 2: Peg Transfer, 3: Suture, 4: Artery Risk */
-double g_mode_timer = 0.0;
-
-void set_cartesian_target(double x, double y, double z) {
-    g_target_cartesian.x = x;
-    g_target_cartesian.y = y;
-    g_target_cartesian.z = z;
-    g_surgical_mode = 0; /* Switch to manual teleop tracking */
-}
-
-void set_gripper_target(double grip_rad) {
-    g_target_gripper_rad = grip_rad;
-}
-
-void set_surgical_mode(int mode) {
-    g_surgical_mode = mode;
-    g_mode_timer = 0.0;
-}
 
 #ifdef _WIN32
 #include <windows.h>
@@ -70,9 +38,59 @@ static int g_qpc_init = 0;
 #include <sys/syspage.h>
 #endif
 
-#define EXPECTED_INTERVAL_US 1000.0
+extern system_telemetry_t g_telemetry;
+extern qnx_state_table_t g_state_table;
+extern volatile bool g_system_running;
 
-static double get_time_us(void) {
+/* Global Real-Time Robotic Subsystems */
+safety_supervisor_t   g_safety_supervisor;
+safety_filter_state_t g_safety_filter;
+cable_coupling_t      g_coupling;
+cia402_drive_t        g_drive;
+trocar_rcm_t          g_trocar = {
+    .position = { .x = 0.0, .y = 0.0, .z = 0.0 },
+    .normal   = { .x = 0.0, .y = 0.0, .z = 1.0 },
+    .max_rcm_error_mm = 3.0
+};
+
+/* Bounded Thread-Safe Command Queue */
+typedef enum {
+    CMD_NONE = 0,
+    CMD_SERVO_CP,
+    CMD_GRIPPER,
+    CMD_SET_MODE,
+    CMD_CRTK_STATE,
+    CMD_AUTHORIZE_MOTION,
+    CMD_ESTOP,
+    CMD_ACK_FAULT,
+    CMD_RECOVER
+} rt_cmd_type_t;
+
+typedef struct {
+    rt_cmd_type_t type;
+    double        x, y, z, grip;
+    int           int_val;
+    char          str_val[64];
+} rt_cmd_t;
+
+static rt_cmd_t        g_cmd_queue[CMD_QUEUE_CAPACITY];
+static int             g_cmd_head = 0;
+static int             g_cmd_tail = 0;
+static int             g_cmd_count = 0;
+static uint32_t        g_cmd_dropped_overflow = 0;
+static pthread_mutex_t g_cmd_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Controller Setpoints & Configuration */
+static vec3_t   g_target_cartesian = { .x = 0.0, .y = 0.0, .z = 120.0 };
+static double   g_target_gripper_rad = 0.35;
+static int      g_surgical_mode = 0;
+static double   g_mode_timer = 0.0;
+static uint32_t g_target_freq_hz = 1000;
+static volatile bool g_inject_deadline_overrun = false;
+static volatile bool g_inject_watchdog_stall = false;
+static vec3_t   g_prev_actual_tip = { .x = 0.0, .y = 0.0, .z = 120.0 };
+
+uint64_t neurosurg_monotonic_ns(void) {
 #ifdef _WIN32
     if (!g_qpc_init) {
         QueryPerformanceFrequency(&g_qpc_freq);
@@ -80,249 +98,232 @@ static double get_time_us(void) {
     }
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    return ((double)now.QuadPart * 1000000.0) / (double)g_qpc_freq.QuadPart;
+    /* Avoid 64-bit overflow */
+    return (uint64_t)(((double)now.QuadPart * 1e9) / (double)g_qpc_freq.QuadPart);
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000000.0 + (double)ts.tv_nsec / 1000.0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 #endif
 }
 
-/**
- * ros2_control Phase 1: hardware_read()
- * Synchronous PDO / encoder read cycle (< 125 µs) through HAL
- */
-static inline void hardware_read(joint_state_t *joints) {
-    /* Read real or simulated hardware through HAL */
-    hal_read_feedback(joints);
-
-    /* Translates motor encoder ticks to decoupled joint angles using C matrix */
-    double theta[ROBOT_NUM_JOINTS];
-    for (int i = 0; i < ROBOT_NUM_JOINTS; i++) {
-        theta[i] = joints->q[i];
-    }
-    motor_to_joint_positions(&g_coupling, theta, joints->q);
+static double get_time_us(void) {
+    return (double)neurosurg_monotonic_ns() / 1000.0;
 }
 
-/**
- * ros2_control Phase 2: controller_update()
- * Executes RCM forward kinematics, safety step-clipping, and impedance control
- */
-static void controller_update(double dt_sec) {
-    double t = (double)g_telemetry.jitter.total_cycles * 0.001;
+bool rt_enqueue_command(rt_cmd_type_t type, double x, double y, double z, double grip, int ival, const char *sval) {
+    pthread_mutex_lock(&g_cmd_mutex);
+    if (g_cmd_count >= CMD_QUEUE_CAPACITY) {
+        g_cmd_dropped_overflow++;
+        pthread_mutex_unlock(&g_cmd_mutex);
+        return false;
+    }
+    rt_cmd_t *c = &g_cmd_queue[g_cmd_tail];
+    c->type = type;
+    c->x = x; c->y = y; c->z = z; c->grip = grip;
+    c->int_val = ival;
+    if (sval) snprintf(c->str_val, sizeof(c->str_val), "%s", sval);
+    else c->str_val[0] = '\0';
 
-    /* 1. Step CiA 402 Drive State Machine */
-    bool req_enable = (g_telemetry.crtk_state == CRTK_STATE_ENABLED);
-    bool req_qstop  = (g_telemetry.crtk_state == CRTK_STATE_FAULT);
-    cia402_step_state_machine(&g_drive, req_enable, req_qstop, false);
+    g_cmd_tail = (g_cmd_tail + 1) % CMD_QUEUE_CAPACITY;
+    g_cmd_count++;
+    pthread_mutex_unlock(&g_cmd_mutex);
+    return true;
+}
 
-    switch (g_telemetry.crtk_state) {
-        case CRTK_STATE_DISABLED:
-            g_telemetry.cartesian.velocity = 0.0;
-            g_telemetry.cartesian.force_mag = 0.0;
-            for (int i = 0; i < ROBOT_NUM_JOINTS; i++) {
-                g_telemetry.joints.qd[i] = 0.0;
-                g_telemetry.joints.tau[i] = 0.0;
-            }
-            break;
+bool set_cartesian_target(double x, double y, double z) {
+    vec3_t cand = { x, y, z };
+    char err[128];
+    if (!safety_validate_cartesian_cmd(&g_safety_supervisor, &cand, err, sizeof(err))) {
+        snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg), "REJECTED: %s", err);
+        return false;
+    }
+    return rt_enqueue_command(CMD_SERVO_CP, x, y, z, -1.0, 0, NULL);
+}
 
-        case CRTK_STATE_HOMING:
-            g_telemetry.is_busy = true;
-            bool all_homed = true;
-            for (int i = 0; i < ROBOT_NUM_JOINTS; i++) {
-                if (fabs(g_telemetry.joints.q[i]) > 0.005) {
-                    g_telemetry.joints.q[i] *= 0.96;
-                    all_homed = false;
-                }
-            }
-            if (all_homed) {
-                g_telemetry.is_homed = true;
-                g_telemetry.is_busy = false;
-                g_telemetry.crtk_state = CRTK_STATE_ENABLED;
-                snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                         "CRTK: All 7 surgical joints zeroed. State transitioned to ENABLED.");
-            }
-            break;
+void set_gripper_target(double grip_rad) {
+    if (grip_rad >= 0.0 && grip_rad <= 1.0) {
+        rt_enqueue_command(CMD_GRIPPER, 0, 0, 0, grip_rad, 0, NULL);
+    }
+}
 
-        case CRTK_STATE_ENABLED: {
-            vec3_t cmd_pos = g_target_cartesian;
+void set_surgical_mode(int mode) {
+    rt_enqueue_command(CMD_SET_MODE, 0, 0, 0, 0, mode, NULL);
+}
 
-            if (g_surgical_mode == 1) {
-                /* Autonomous Micro-Incision Routine */
-                g_mode_timer += dt_sec;
-                if (g_mode_timer < 1.0) {
-                    /* Stage 1: Approach incision entry */
-                    cmd_pos.x = -25.0; cmd_pos.y = -10.0; cmd_pos.z = 112.0;
-                    g_target_gripper_rad = 0.05;
-                } else if (g_mode_timer < 2.0) {
-                    /* Stage 2: Descend scalpel tip onto tissue (Z=125mm) */
-                    cmd_pos.x = -25.0; cmd_pos.y = -10.0; cmd_pos.z = 125.0;
-                } else if (g_mode_timer < 5.0) {
-                    /* Stage 3: Cut across tissue line from X=-25 to X=+25 */
-                    double progress = (g_mode_timer - 2.0) / 3.0;
-                    cmd_pos.x = -25.0 + 50.0 * progress;
-                    cmd_pos.y = -10.0;
-                    cmd_pos.z = 125.0;
-                } else if (g_mode_timer < 6.5) {
-                    /* Stage 4: Retract scalpel up to safe clearance */
-                    cmd_pos.x = 25.0; cmd_pos.y = -10.0; cmd_pos.z = 110.0;
-                } else {
-                    g_surgical_mode = 0; /* Completed */
-                    g_target_cartesian = cmd_pos;
-                }
-            } else if (g_surgical_mode == 2) {
-                /* SAGES FLS Peg-Transfer Benchmark Routine */
-                g_mode_timer += dt_sec;
-                if (g_mode_timer < 1.0) {
-                    /* Stage 1: Hover over Left Peg */
-                    cmd_pos.x = -20.0; cmd_pos.y = 30.0; cmd_pos.z = 108.0;
-                    g_target_gripper_rad = 0.40; /* Open jaws */
-                } else if (g_mode_timer < 2.0) {
-                    /* Stage 2: Lower jaws over the rubber ring */
-                    cmd_pos.x = -20.0; cmd_pos.y = 30.0; cmd_pos.z = 125.0;
-                    g_target_gripper_rad = 0.40;
-                } else if (g_mode_timer < 2.6) {
-                    /* Stage 3: Grip the ring firmly */
-                    cmd_pos.x = -20.0; cmd_pos.y = 30.0; cmd_pos.z = 125.0;
-                    g_target_gripper_rad = 0.04; /* Pinch */
-                } else if (g_mode_timer < 3.8) {
-                    /* Stage 4: Lift ring vertically off Left Peg */
-                    cmd_pos.x = -20.0; cmd_pos.y = 30.0; cmd_pos.z = 95.0;
-                    g_target_gripper_rad = 0.04;
-                } else if (g_mode_timer < 5.2) {
-                    /* Stage 5: Transport ring laterally across to Right Peg */
-                    double progress = (g_mode_timer - 3.8) / 1.4;
-                    cmd_pos.x = -20.0 + 40.0 * progress;
-                    cmd_pos.y = 30.0;
-                    cmd_pos.z = 95.0;
-                    g_target_gripper_rad = 0.04;
-                } else if (g_mode_timer < 6.4) {
-                    /* Stage 6: Lower ring onto Right Peg */
-                    cmd_pos.x = 20.0; cmd_pos.y = 30.0; cmd_pos.z = 125.0;
-                    g_target_gripper_rad = 0.04;
-                } else if (g_mode_timer < 7.0) {
-                    /* Stage 7: Release grip */
-                    cmd_pos.x = 20.0; cmd_pos.y = 30.0; cmd_pos.z = 125.0;
-                    g_target_gripper_rad = 0.40; /* Release */
-                } else if (g_mode_timer < 8.0) {
-                    /* Stage 8: Retract tool to clearance */
-                    cmd_pos.x = 20.0; cmd_pos.y = 30.0; cmd_pos.z = 105.0;
-                    g_target_gripper_rad = 0.40;
-                } else {
-                    g_surgical_mode = 0; /* Benchmark complete */
-                    g_target_cartesian = cmd_pos;
-                }
-            } else if (g_surgical_mode == 3) {
-                /* Suture Knotting Routine */
-                g_mode_timer += dt_sec;
-                double phase = fmod(g_mode_timer, 4.0);
-                cmd_pos.x = -15.0 + 30.0 * (phase / 4.0);
-                cmd_pos.y = -10.0 + 4.0 * sin(phase * M_PI * 2.0);
-                cmd_pos.z = 120.0 + 5.0 * cos(phase * M_PI);
-                g_target_gripper_rad = 0.15 + 0.15 * sin(phase * M_PI * 2.0);
-            } else if (g_surgical_mode == 4) {
-                /* Boundary Approach (Hepatic Artery Intrusion Test) */
-                g_mode_timer += dt_sec;
-                cmd_pos.x = -10.0 - 15.0 * (g_mode_timer / 2.0);
-                cmd_pos.y = -27.0;
-                cmd_pos.z = 125.0;
-            }
+bool rt_set_frequency_hz(uint32_t hz) {
+    if (hz < 100 || hz > 2000) return false;
+    g_target_freq_hz = hz;
+    g_telemetry.jitter.target_freq_hz = hz;
+    g_telemetry.jitter.expected_interval_us = 1000000.0 / (double)hz;
+    return true;
+}
 
-            /* Pass through Raven-II Step-Clipping & Rate-Limiting Safety Filter */
-            vec3_t safe_pos;
-            if (!filter_cartesian_step(&g_safety_filter, &cmd_pos, dt_sec, &safe_pos)) {
-                g_telemetry.crtk_state = CRTK_STATE_FAULT;
-                snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                         "CRTK FAULT: Raven-II step-clipping jump limit exceeded!");
-                break;
-            }
+uint32_t rt_get_queue_overflow_count(void) {
+    return g_cmd_dropped_overflow;
+}
 
-            /* Calculate RCM Inverse Kinematics */
-            enforce_rcm_nullspace_ik(&g_trocar, &safe_pos, g_telemetry.joints.q);
-            g_telemetry.joints.q[6] = g_target_gripper_rad;
+void rt_inject_deadline_overrun(bool enable) {
+    g_inject_deadline_overrun = enable;
+}
 
-            /* Check RCM Trocar lateral constraint violation */
-            double rcm_err = compute_rcm_deviation(&g_trocar, g_telemetry.joints.q);
-            if (rcm_err > g_trocar.max_rcm_error_mm) {
-                g_telemetry.crtk_state = CRTK_STATE_FAULT;
-                snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                         "CRTK FAULT: RCM incision lateral strain (%.2f mm) violated tolerance!", rcm_err);
-                break;
-            }
+void rt_inject_watchdog_stall(bool enable) {
+    g_inject_watchdog_stall = enable;
+}
 
-            /* Forward Kinematics verification */
-            vec3_t actual_tip;
-            compute_forward_kinematics(g_telemetry.joints.q, &actual_tip, NULL);
-            g_telemetry.cartesian.x = actual_tip.x;
-            g_telemetry.cartesian.y = actual_tip.y;
-            g_telemetry.cartesian.z = actual_tip.z;
-
-            /* Tip speed and tissue contact force (compliant tissue resistance) */
-            double dx = safe_pos.x - g_safety_filter.last_valid_pos.x;
-            double dy = safe_pos.y - g_safety_filter.last_valid_pos.y;
-            double dz = safe_pos.z - g_safety_filter.last_valid_pos.z;
-            g_telemetry.cartesian.velocity = sqrt(dx*dx + dy*dy + dz*dz) / dt_sec;
-            if (actual_tip.z > 123.0) {
-                g_telemetry.cartesian.force_mag = 0.5 + (actual_tip.z - 123.0) * 0.45;
-            } else {
-                g_telemetry.cartesian.force_mag = 0.05;
-            }
-
-            /* Joint Torque calculation with Raven-II torque clamping */
-            for (int i = 0; i < ROBOT_NUM_JOINTS; i++) {
-                g_telemetry.joints.tau[i] = 0.35 * sin(t + (double)i);
-            }
-            clamp_joint_torques(g_telemetry.joints.tau);
-            break;
+int rt_inject_queue_overflow_test(void) {
+    int rejected = 0;
+    for (int i = 0; i < CMD_QUEUE_CAPACITY + 10; i++) {
+        if (!rt_enqueue_command(CMD_GRIPPER, 0, 0, 0, 0.35, 0, NULL)) {
+            rejected++;
         }
-
-        case CRTK_STATE_PAUSED:
-            g_telemetry.cartesian.velocity = 0.0;
-            for (int i = 0; i < ROBOT_NUM_JOINTS; i++) {
-                g_telemetry.joints.qd[i] = 0.0;
-                g_telemetry.joints.tau[i] = 0.15;
-            }
-            break;
-
-        case CRTK_STATE_FAULT:
-            /* Passive mechanical damping: velocity bleed to 0 */
-            g_telemetry.cartesian.velocity *= 0.8;
-            g_telemetry.cartesian.force_mag = 0.0;
-            for (int i = 0; i < ROBOT_NUM_JOINTS; i++) {
-                g_telemetry.joints.qd[i] *= 0.8;
-                g_telemetry.joints.tau[i] = 0.0;
-            }
-            break;
-
-        default:
-            break;
     }
+    return rejected;
 }
 
-/**
- * ros2_control Phase 3: hardware_write()
- * Dispatches motor torques through HAL after inverse cable-coupling transformation
- */
-static inline void hardware_write(const joint_state_t *joints) {
-    double tau_motor[ROBOT_NUM_JOINTS];
-    joint_to_motor_torques(&g_coupling, joints->tau, tau_motor);
-    
-    joint_state_t cmd = *joints;
-    for (int i = 0; i < ROBOT_NUM_JOINTS; i++) {
-        cmd.tau[i] = tau_motor[i];
+static void drain_command_queue(void) {
+    pthread_mutex_lock(&g_cmd_mutex);
+    while (g_cmd_count > 0) {
+        rt_cmd_t cmd = g_cmd_queue[g_cmd_head];
+        g_cmd_head = (g_cmd_head + 1) % CMD_QUEUE_CAPACITY;
+        g_cmd_count--;
+
+        switch (cmd.type) {
+            case CMD_SERVO_CP:
+                g_target_cartesian.x = cmd.x;
+                g_target_cartesian.y = cmd.y;
+                g_target_cartesian.z = cmd.z;
+                g_surgical_mode = 0;
+                break;
+            case CMD_GRIPPER:
+                g_target_gripper_rad = cmd.grip;
+                break;
+            case CMD_SET_MODE:
+                g_surgical_mode = cmd.int_val;
+                g_mode_timer = 0.0;
+                break;
+            default:
+                break;
+        }
     }
-    hal_write_commands(&cmd);
+    pthread_mutex_unlock(&g_cmd_mutex);
 }
 
-/**
- * Periodic 1 kHz Step
- */
-void rt_step(double dt_us, double actual_interval_us) {
-    (void)dt_us;
+static void controller_update(double dt_sec, uint64_t sensor_ts_ns, bool hal_rx_ok, uint64_t now_ns) {
+    drain_command_queue();
+
+    /* Step CiA 402 Drive State Machine */
+    bool req_enable = (g_telemetry.crtk_state == CRTK_STATE_ENABLED && g_safety_supervisor.motion_authorized);
+    bool req_stop   = (g_telemetry.crtk_state == CRTK_STATE_FAULT || g_safety_supervisor.estop_engaged);
+    bool req_reset  = (!g_safety_supervisor.fault_latched && g_telemetry.crtk_state == CRTK_STATE_DISABLED);
+    cia402_step_state_machine(&g_drive, req_enable, req_stop, req_reset);
+
+    /* Compute current tip pose & RCM deviation from sensor feedback */
+    vec3_t actual_tip = g_prev_actual_tip;
+    compute_forward_kinematics_trocar(&g_trocar, g_telemetry.joints.q, &actual_tip, NULL);
+    double rcm_err = compute_rcm_deviation(&g_trocar, g_telemetry.joints.q);
+
+    /* Compute true Cartesian velocity BEFORE updating previous tip */
+    double vx = (actual_tip.x - g_prev_actual_tip.x) / dt_sec;
+    double vy = (actual_tip.y - g_prev_actual_tip.y) / dt_sec;
+    double vz = (actual_tip.z - g_prev_actual_tip.z) / dt_sec;
+    g_prev_actual_tip = actual_tip;
+
+    g_telemetry.cartesian.x = actual_tip.x;
+    g_telemetry.cartesian.y = actual_tip.y;
+    g_telemetry.cartesian.z = actual_tip.z;
+    g_telemetry.cartesian.velocity = sqrt(vx * vx + vy * vy + vz * vz);
+    g_telemetry.cartesian.force_mag = (actual_tip.z > 123.0) ? (0.5 + (actual_tip.z - 123.0) * 0.45) : 0.05;
+
+    /* Independent Safety Supervisor Step */
+    if (!g_inject_watchdog_stall) {
+        safety_watchdog_kick(&g_safety_supervisor, now_ns);
+    }
+
+    bool safety_ok = safety_supervisor_step(
+        &g_safety_supervisor,
+        &g_telemetry.joints,
+        &g_telemetry.cartesian,
+        rcm_err,
+        g_trocar.max_rcm_error_mm,
+        sensor_ts_ns,
+        hal_rx_ok && hal_check_comm_health(now_ns),
+        &g_telemetry.ai,
+        now_ns
+    );
+
+    g_telemetry.motion_authorized = g_safety_supervisor.motion_authorized;
+
+    if (!safety_ok) {
+        g_telemetry.crtk_state = CRTK_STATE_FAULT;
+        snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
+                 "SAFETY FAULT: %.140s", g_safety_supervisor.fault_reason);
+        return;
+    }
+
+    /* Non-actuating research mode: hold position when motion is not authorized or not ENABLED */
+    if (!g_safety_supervisor.motion_authorized || g_telemetry.crtk_state != CRTK_STATE_ENABLED) {
+        if (g_telemetry.crtk_state == CRTK_STATE_HOMING) {
+            g_target_cartesian.x = 0.0;
+            g_target_cartesian.y = 0.0;
+            g_target_cartesian.z = 120.0;
+            g_telemetry.is_homed = true;
+            g_telemetry.crtk_state = CRTK_STATE_DISABLED;
+            snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
+                     "Homing complete. Returned to DISABLED (safe idle).");
+        }
+        return;
+    }
+
+    /* Motion Authorized & ENABLED: Trajectory & RCM IK */
+    vec3_t cmd_pos = g_target_cartesian;
+    if (g_surgical_mode == 1) {
+        g_mode_timer += dt_sec;
+        if (g_mode_timer < 1.0)      { cmd_pos = (vec3_t){ -25.0, -10.0, 112.0 }; g_target_gripper_rad = 0.05; }
+        else if (g_mode_timer < 2.0) { cmd_pos = (vec3_t){ -25.0, -10.0, 125.0 }; }
+        else if (g_mode_timer < 5.0) { cmd_pos = (vec3_t){ -25.0 + 50.0 * ((g_mode_timer - 2.0) / 3.0), -10.0, 125.0 }; }
+        else if (g_mode_timer < 6.5) { cmd_pos = (vec3_t){ 25.0, -10.0, 110.0 }; }
+        else { g_surgical_mode = 0; g_target_cartesian = cmd_pos; }
+    } else if (g_surgical_mode == 2) {
+        g_mode_timer += dt_sec;
+        if (g_mode_timer < 1.0)      { cmd_pos = (vec3_t){ -20.0, 30.0, 108.0 }; g_target_gripper_rad = 0.40; }
+        else if (g_mode_timer < 2.0) { cmd_pos = (vec3_t){ -20.0, 30.0, 125.0 }; g_target_gripper_rad = 0.40; }
+        else if (g_mode_timer < 2.6) { cmd_pos = (vec3_t){ -20.0, 30.0, 125.0 }; g_target_gripper_rad = 0.04; }
+        else if (g_mode_timer < 3.8) { cmd_pos = (vec3_t){ -20.0, 30.0,  95.0 }; g_target_gripper_rad = 0.04; }
+        else if (g_mode_timer < 5.2) { cmd_pos = (vec3_t){ -20.0 + 40.0 * ((g_mode_timer - 3.8) / 1.4), 30.0, 95.0 }; g_target_gripper_rad = 0.04; }
+        else if (g_mode_timer < 6.4) { cmd_pos = (vec3_t){  20.0, 30.0, 125.0 }; g_target_gripper_rad = 0.04; }
+        else if (g_mode_timer < 7.0) { cmd_pos = (vec3_t){  20.0, 30.0, 125.0 }; g_target_gripper_rad = 0.40; }
+        else if (g_mode_timer < 8.0) { cmd_pos = (vec3_t){  20.0, 30.0, 105.0 }; g_target_gripper_rad = 0.40; }
+        else { g_surgical_mode = 0; g_target_cartesian = cmd_pos; }
+    }
+
+    vec3_t safe_pos;
+    if (!filter_cartesian_step(&g_safety_filter, &cmd_pos, dt_sec, &safe_pos)) {
+        safety_latch_fault(&g_safety_supervisor, FAULT_STEP_JUMP_EXCEEDED,
+                           "Raven-II step-clipping jump limit (>75mm) exceeded");
+        g_telemetry.crtk_state = CRTK_STATE_FAULT;
+        return;
+    }
+
+    double q_cmd[ROBOT_NUM_JOINTS];
+    memcpy(q_cmd, g_telemetry.joints.q, sizeof(q_cmd));
+    if (!enforce_rcm_nullspace_ik(&g_trocar, &safe_pos, q_cmd)) {
+        safety_latch_fault(&g_safety_supervisor, FAULT_WORKSPACE_BOUNDARY,
+                           "RCM IK rejected target (singularity or joint limit)");
+        g_telemetry.crtk_state = CRTK_STATE_FAULT;
+        return;
+    }
+    q_cmd[6] = g_target_gripper_rad;
+    memcpy(g_telemetry.joints.q, q_cmd, sizeof(q_cmd));
+}
+
+void rt_step(double expected_us, double actual_interval_us) {
+    uint64_t step_start_ns = neurosurg_monotonic_ns();
+    g_telemetry.timestamp_ns = step_start_ns;
     g_telemetry.jitter.total_cycles++;
     g_telemetry.jitter.current_interval_us = actual_interval_us;
-    
-    double jitter = fabs(actual_interval_us - EXPECTED_INTERVAL_US);
+
+    double jitter = fabs(actual_interval_us - expected_us);
     g_telemetry.jitter.jitter_us = jitter;
 
     if (g_telemetry.jitter.total_cycles == 1) {
@@ -334,111 +335,142 @@ void rt_step(double dt_us, double actual_interval_us) {
             g_telemetry.jitter.min_interval_us = actual_interval_us;
         if (actual_interval_us > g_telemetry.jitter.max_interval_us)
             g_telemetry.jitter.max_interval_us = actual_interval_us;
-        
         g_telemetry.jitter.avg_interval_us = (0.999 * g_telemetry.jitter.avg_interval_us) + (0.001 * actual_interval_us);
     }
 
-    if (jitter > 200.0) {
+    if (jitter > (expected_us * 0.25)) {
         g_telemetry.jitter.missed_deadlines++;
     }
 
-    /* AI Vision Watchdog (Timeout after 1000ms / 1000 cycles if sentinel stops pulsing) */
-    if (g_telemetry.jitter.total_cycles > 2000) {
-        if (g_telemetry.ai_heartbeat_counter > 1000) {
-            if (g_telemetry.crtk_state != CRTK_STATE_FAULT) {
-                g_telemetry.crtk_state = CRTK_STATE_FAULT;
-                g_telemetry.ai_vision_alive = false;
-                snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                         "CRTK FAULT: AI Vision heartbeat timeout. Safe mechanical damping engaged.");
-            }
-        } else {
-            g_telemetry.ai_heartbeat_counter++;
-        }
-    } else {
-        g_telemetry.ai_heartbeat_counter = 0;
+    /* Fault test: simulated controller execution overrun */
+    if (g_inject_deadline_overrun) {
+        usleep(2500);
     }
 
-    /* ros2_control Zero-Allocation Execution Pipeline */
-    g_telemetry.timestamp_ns = (uint64_t)(get_time_us() * 1000.0);
-    hardware_read(&g_telemetry.joints);
-    controller_update(0.001);
-    hardware_write(&g_telemetry.joints);
+    /* Read HAL Feedback (Software Plant Model or Unavailable Physical Hardware) */
+    uint64_t sensor_ts_ns = 0;
+    joint_state_t fb_joints = g_telemetry.joints;
+    bool rx_ok = hal_read_feedback(&fb_joints, &sensor_ts_ns);
+    if (rx_ok) {
+        double theta[ROBOT_NUM_JOINTS];
+        memcpy(theta, fb_joints.q, sizeof(theta));
+        motor_to_joint_positions(&g_coupling, theta, fb_joints.q);
+        g_telemetry.joints = fb_joints;
+    }
 
-    /* cisst State Table Advance (Lock-Free Commit) */
+    double dt_sec = expected_us / 1000000.0;
+    controller_update(dt_sec, sensor_ts_ns, rx_ok, step_start_ns);
+
+    /* Write Command to HAL */
+    double tau_motor[ROBOT_NUM_JOINTS];
+    joint_to_motor_torques(&g_coupling, g_telemetry.joints.tau, tau_motor);
+    joint_state_t cmd = g_telemetry.joints;
+    memcpy(cmd.tau, tau_motor, sizeof(tau_motor));
+    hal_write_commands(&cmd, g_safety_supervisor.motion_authorized && (g_telemetry.crtk_state == CRTK_STATE_ENABLED),
+                       g_safety_supervisor.estop_engaged, dt_sec);
+
+    /* Measure Execution Time */
+    uint64_t step_end_ns = neurosurg_monotonic_ns();
+    double exec_us = (double)(step_end_ns - step_start_ns) / 1000.0;
+    g_telemetry.jitter.exec_time_us = exec_us;
+    if (exec_us > g_telemetry.jitter.max_exec_time_us) {
+        g_telemetry.jitter.max_exec_time_us = exec_us;
+    }
+
+    /* Lock-Free State Table Advance */
     state_entry_t entry = {
         .tic_id = g_telemetry.jitter.total_cycles,
-        .timestamp_ns = g_telemetry.timestamp_ns,
+        .timestamp_ns = step_start_ns,
         .state = g_telemetry.crtk_state,
         .is_homed = g_telemetry.is_homed,
         .is_busy = g_telemetry.is_busy,
         .cartesian = g_telemetry.cartesian,
         .joints = g_telemetry.joints,
-        .jitter_us = jitter
+        .jitter_us = jitter,
+        .exec_time_us = exec_us
     };
     state_table_advance_entry(&g_state_table, &entry);
 }
 
 void* rt_loop_thread(void* arg) {
     (void)arg;
-    printf("[NeuroSurg-RT] 1 kHz Hard RT Control Loop running (Priority 63, SCHED_FIFO)...\n");
-
-    /* Initialize subsystems */
-    hal_init(HW_TYPE_DVRK_PSM); /* Default: da Vinci Research Kit 7-DOF PSM */
+    hal_init(HW_TYPE_SIMULATED_PLANT);
     init_cable_coupling(&g_coupling);
     cia402_init_drive(&g_drive);
     state_table_init(&g_state_table);
+    safety_supervisor_init(&g_safety_supervisor);
     init_safety_filter(&g_safety_filter, &g_target_cartesian);
 
-#ifdef _WIN32
-    timeBeginPeriod(1);
-    HANDLE hTimer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-#endif
+    g_telemetry.crtk_state = CRTK_STATE_DISABLED; /* Non-actuating default */
+    g_telemetry.motion_authorized = false;
+    g_telemetry.jitter.target_freq_hz = g_target_freq_hz;
+    g_telemetry.jitter.expected_interval_us = 1000000.0 / (double)g_target_freq_hz;
 
 #ifdef __QNX__
+    snprintf(g_telemetry.jitter.timing_mode, sizeof(g_telemetry.jitter.timing_mode), "QNX_SCHED_FIFO");
     struct sched_param param;
     param.sched_priority = 63;
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+    struct timespec next_ts;
+    clock_gettime(CLOCK_MONOTONIC, &next_ts);
+#elif defined(_WIN32)
+    snprintf(g_telemetry.jitter.timing_mode, sizeof(g_telemetry.jitter.timing_mode), "WINDOWS_HOST_BEST_EFFORT");
+    timeBeginPeriod(1);
+    HANDLE hTimer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+#else
+    snprintf(g_telemetry.jitter.timing_mode, sizeof(g_telemetry.jitter.timing_mode), "POSIX_HOST_BEST_EFFORT");
 #endif
 
     double prev_time = get_time_us();
-    double next_tick_us = prev_time + EXPECTED_INTERVAL_US;
+    double next_tick_us = prev_time + g_telemetry.jitter.expected_interval_us;
 
-    while (1) {
+    while (g_system_running) {
+        double expected_us = g_telemetry.jitter.expected_interval_us;
         double now = get_time_us();
         double elapsed_us = now - prev_time;
         prev_time = now;
 
-        rt_step(EXPECTED_INTERVAL_US, elapsed_us);
+        rt_step(expected_us, elapsed_us);
 
-#ifdef _WIN32
+#ifdef __QNX__
+        uint64_t step_ns = (uint64_t)(expected_us * 1000.0);
+        next_ts.tv_nsec += (long)(step_ns % 1000000000ULL);
+        next_ts.tv_sec  += (time_t)(step_ns / 1000000000ULL);
+        if (next_ts.tv_nsec >= 1000000000L) {
+            next_ts.tv_sec++;
+            next_ts.tv_nsec -= 1000000000L;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL);
+#elif defined(_WIN32)
         double rem_us = next_tick_us - get_time_us();
         if (rem_us > 600.0 && hTimer != NULL) {
             LARGE_INTEGER due;
-            due.QuadPart = -(LONGLONG)((rem_us - 300.0) * 10.0); /* 100ns units, leave 300us for spin */
+            due.QuadPart = -(LONGLONG)((rem_us - 300.0) * 10.0);
             SetWaitableTimer(hTimer, &due, 0, NULL, NULL, FALSE);
             WaitForSingleObject(hTimer, 2);
         }
-        while (get_time_us() < next_tick_us) {
+        while (get_time_us() < next_tick_us && g_system_running) {
             if ((next_tick_us - get_time_us()) > 150.0) {
                 SwitchToThread();
             }
         }
-        next_tick_us += EXPECTED_INTERVAL_US;
-        /* Prevent catch-up burst if OS preempted past deadline */
+        next_tick_us += expected_us;
         double after = get_time_us();
         if (next_tick_us <= after) {
-            next_tick_us = after + EXPECTED_INTERVAL_US;
+            next_tick_us = after + expected_us;
         }
 #else
         double compute_time = get_time_us() - now;
-        double sleep_time_us = EXPECTED_INTERVAL_US - compute_time;
-        if (sleep_time_us > 0) {
-            usleep((useconds_t)sleep_time_us);
-        }
-        next_tick_us += EXPECTED_INTERVAL_US;
+        double sleep_time_us = expected_us - compute_time;
+        if (sleep_time_us > 0) usleep((useconds_t)sleep_time_us);
+        next_tick_us += expected_us;
 #endif
     }
 
+#ifdef _WIN32
+    if (hTimer) CloseHandle(hTimer);
+    timeEndPeriod(1);
+#endif
     return NULL;
 }

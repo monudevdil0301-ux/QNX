@@ -1,7 +1,9 @@
 /**
  * @file resmgr_actuator.c
- * @brief Custom QNX SDP 8.0 Resource Manager exposing /dev/safe_actuator.
- * Supports CRTK state commands and lock-free state table queries.
+ * @brief QNX SDP 8.0 Resource Manager exposing /dev/safe_actuator.
+ * Implements open, close, read, write, devctl, dispatch loop, and clean shutdown
+ * using documented QNX 8.0 APIs (#ifdef __QNX__).
+ * On non-QNX hosts, clearly reports HOST_STUB_UNATTACHED without faking QNX APIs.
  */
 
 #include <stdio.h>
@@ -10,189 +12,270 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include "common.h"
+#include "safety_supervisor.h"
 
-#ifdef __QNX__
-#include <sys/iofunc.h>
-#include <sys/dispatch.h>
-#include <sys/neutrino.h>
-#include <sys/syspage.h>
+extern safety_supervisor_t g_safety_supervisor;
+extern volatile bool g_system_running;
 
-static resmgr_connect_funcs_t  connect_funcs;
-static resmgr_io_funcs_t       io_funcs;
-static iofunc_attr_t           attr;
-static dispatch_t              *dpp = NULL;
-static resmgr_context_t        *ctp = NULL;
-static int                     resmgr_id = -1;
-#endif
-
-/* Global In-Memory Shared Telemetry */
+/* Global In-Memory Shared Telemetry (Defaults to Non-Actuating Research Mode) */
 system_telemetry_t g_telemetry = {
     .timestamp_ns = 0,
-    .crtk_state = CRTK_STATE_ENABLED,
+    .crtk_state = CRTK_STATE_DISABLED,
     .is_homed = true,
     .is_busy = false,
+    .motion_authorized = false,
     .cartesian = { .x = 0.0, .y = 0.0, .z = 120.0, .roll = 0.0, .pitch = 0.0, .yaw = 0.0, .velocity = 0.0, .force_mag = 0.05 },
     .joints = {
-        .q = { 0.0, 0.0, 0.15, 0.0, 0.0, 0.0, 0.0 },
+        .q = { 0.0, 1.570796, 120.0, 0.0, 0.0, 0.0, 0.35 },
         .qd = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
         .tau = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     },
     .jitter = {
         .total_cycles = 0,
+        .target_freq_hz = 1000,
+        .expected_interval_us = 1000.0,
         .current_interval_us = 1000.0,
-        .min_interval_us = 998.2,
-        .max_interval_us = 1002.4,
-        .avg_interval_us = 1000.05,
-        .jitter_us = 1.84,
-        .missed_deadlines = 0
+        .min_interval_us = 0.0,
+        .max_interval_us = 0.0,
+        .avg_interval_us = 1000.0,
+        .jitter_us = 0.0,
+        .exec_time_us = 0.0,
+        .max_exec_time_us = 0.0,
+        .missed_deadlines = 0,
+        .timing_mode = "INITIALIZING"
     },
-    .ai_vision_alive = true,
-    .ai_heartbeat_counter = 0,
-    .obstacle_distance_mm = 85.0,
+    .ai = {
+        .worker_alive = false,
+        .worker_pid = 0,
+        .last_frame_ts_ns = 0,
+        .heartbeat_age_ms = 0,
+        .frames_processed = 0,
+        .object_detected = false,
+        .confidence = 0.0,
+        .restricted_zone_intrusion = false,
+        .obstacle_distance_mm = 999.0,
+        .source_label = "INITIALIZING",
+        .last_hazard_event = "Awaiting AI perception worker"
+    },
     .safety_margin_mm = 12.0,
-    .cpu_load_rt_domain = 4.2f,
-    .cpu_load_ai_domain = 18.5f,
-    .active_processes = 4,
-    .last_event_msg = "QNX 8.0 microkernel initialized. CRTK state: ENABLED."
+    .cpu_load_rt_domain = 0.0f,
+    .cpu_load_ai_domain = 0.0f,
+    .active_processes = 1,
+    .recovery_count = 0,
+    .last_event_msg = "System initialized in CRTK DISABLED (non-actuating research mode)."
 };
 
-/* Global Lock-Free cisst State Table */
 qnx_state_table_t g_state_table = {
     .head_idx = 0,
     .table_size = STATE_TABLE_HISTORY_SIZE
 };
 
 #ifdef __QNX__
+#include <sys/iofunc.h>
+#include <sys/dispatch.h>
+#include <sys/neutrino.h>
+#include <sys/resmgr.h>
+#include <devctl.h>
 
-/**
- * Handle POSIX read() on /dev/safe_actuator
- * Formats instantaneous telemetry and CRTK state as JSON
- */
+/* Custom QNX devctl command codes for /dev/safe_actuator */
+#define DCMD_NEUROSURG_ESTOP        __DIOF(_DCMD_MISC, 1, int)
+#define DCMD_NEUROSURG_GET_SAFETY   __DIOF(_DCMD_MISC, 2, int)
+#define DCMD_NEUROSURG_ACK_FAULT    __DION(_DCMD_MISC, 3)
+
+static resmgr_connect_funcs_t  connect_funcs;
+static resmgr_io_funcs_t       io_funcs;
+static iofunc_attr_t           attr;
+static dispatch_t              *dpp = NULL;
+static dispatch_context_t      *ctp = NULL;
+static int                     resmgr_id = -1;
+static pthread_t               g_resmgr_tid;
+static volatile bool           g_resmgr_running = false;
+
+int io_open_handler(resmgr_context_t *ctp, io_open_t *msg, RESMGR_HANDLE_T *handle, void *extra) {
+    return iofunc_open_default(ctp, msg, handle, extra);
+}
+
+int io_close_handler(resmgr_context_t *ctp, void *reserved, RESMGR_OCB_T *ocb) {
+    return iofunc_close_ocb_default(ctp, reserved, ocb);
+}
+
 int io_read_handler(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb) {
-    int nbytes = 0;
-    char buffer[2048];
+    int status = iofunc_read_verify(ctp, msg, ocb, NULL);
+    if (status != EOK) return status;
 
     if ((msg->i.xtype & _IO_XFLAG_MASK) != _IO_XFLAG_NONE) {
         return ENOSYS;
     }
 
+    char buffer[1024];
     snprintf(buffer, sizeof(buffer),
-        "{\n"
-        "  \"crtk_state\": %d,\n"
-        "  \"is_homed\": %s,\n"
-        "  \"is_busy\": %s,\n"
-        "  \"pos\": {\"x\": %.2f, \"y\": %.2f, \"z\": %.2f},\n"
-        "  \"velocity\": %.2f,\n"
-        "  \"force\": %.2f,\n"
-        "  \"jitter_us\": %.2f,\n"
-        "  \"missed_deadlines\": %u,\n"
-        "  \"ai_alive\": %s,\n"
-        "  \"obstacle_dist_mm\": %.2f,\n"
-        "  \"joints\": [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f],\n"
-        "  \"event\": \"%s\"\n"
-        "}\n",
+        "{\"crtk_state\":%d,\"safety_state\":\"%s\",\"motion_authorized\":%s,"
+        "\"pos\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},\"jitter_us\":%.2f,\"missed_deadlines\":%u}\n",
         g_telemetry.crtk_state,
-        g_telemetry.is_homed ? "true" : "false",
-        g_telemetry.is_busy ? "true" : "false",
+        safety_state_name(g_safety_supervisor.state),
+        g_telemetry.motion_authorized ? "true" : "false",
         g_telemetry.cartesian.x, g_telemetry.cartesian.y, g_telemetry.cartesian.z,
-        g_telemetry.cartesian.velocity,
-        g_telemetry.cartesian.force_mag,
         g_telemetry.jitter.jitter_us,
-        g_telemetry.jitter.missed_deadlines,
-        g_telemetry.ai_vision_alive ? "true" : "false",
-        g_telemetry.obstacle_distance_mm,
-        g_telemetry.joints.q[0], g_telemetry.joints.q[1], g_telemetry.joints.q[2],
-        g_telemetry.joints.q[3], g_telemetry.joints.q[4], g_telemetry.joints.q[5],
-        g_telemetry.joints.q[6],
-        g_telemetry.last_event_msg
+        g_telemetry.jitter.missed_deadlines
     );
 
-    nbytes = strlen(buffer);
-    if (ocb->offset >= nbytes) {
+    size_t len = strlen(buffer);
+    if (ocb->offset >= (off_t)len) {
         _IO_SET_READ_NBYTES(ctp, 0);
         return _RESMGR_PTR(ctp, NULL, 0);
     }
 
-    nbytes -= ocb->offset;
-    _IO_SET_READ_NBYTES(ctp, nbytes);
-    ocb->offset += nbytes;
+    size_t nbytes = len - (size_t)ocb->offset;
+    if (nbytes > msg->i.nbytes) nbytes = msg->i.nbytes;
 
-    return _RESMGR_PTR(ctp, buffer + ocb->offset - nbytes, nbytes);
+    MsgReply(ctp->rcvid, nbytes, buffer + ocb->offset, nbytes);
+    ocb->offset += nbytes;
+    return _RESMGR_NOREPLY;
 }
 
-/**
- * Handle POSIX write() on /dev/safe_actuator
- * Accepts standard CRTK state commands: enable, disable, pause, resume, home, clear_fault
- */
 int io_write_handler(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
-    char cmd[128];
-    int nbytes = msg->i.nbytes;
-    if (nbytes >= sizeof(cmd)) nbytes = sizeof(cmd) - 1;
+    int status = iofunc_write_verify(ctp, msg, ocb, NULL);
+    if (status != EOK) return status;
 
-    resmgr_msgget(ctp, cmd, nbytes, sizeof(msg->i));
+    if ((msg->i.xtype & _IO_XFLAG_MASK) != _IO_XFLAG_NONE) {
+        return ENOSYS;
+    }
+
+    char cmd[64];
+    size_t nbytes = msg->i.nbytes;
+    if (nbytes == 0 || nbytes >= sizeof(cmd)) {
+        return EINVAL;
+    }
+
+    if (resmgr_msgread(ctp, cmd, nbytes, sizeof(msg->i)) != (ssize_t)nbytes) {
+        return errno;
+    }
     cmd[nbytes] = '\0';
 
-    if (strncmp(cmd, "enable", 6) == 0) {
-        g_telemetry.crtk_state = CRTK_STATE_ENABLED;
-        snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                 "CRTK: Arm transitioned to ENABLED");
+    if (strncmp(cmd, "estop", 5) == 0) {
+        safety_trigger_estop(&g_safety_supervisor, "QNX resmgr E-STOP");
+        g_telemetry.crtk_state = CRTK_STATE_FAULT;
     } else if (strncmp(cmd, "disable", 7) == 0) {
+        safety_authorize_motion(&g_safety_supervisor, false, NULL, 0);
         g_telemetry.crtk_state = CRTK_STATE_DISABLED;
-        snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                 "CRTK: Arm transitioned to DISABLED");
-    } else if (strncmp(cmd, "pause", 5) == 0) {
-        g_telemetry.crtk_state = CRTK_STATE_PAUSED;
-        snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                 "CRTK: Arm transitioned to PAUSED");
-    } else if (strncmp(cmd, "resume", 6) == 0) {
-        g_telemetry.crtk_state = CRTK_STATE_ENABLED;
-        snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                 "CRTK: Arm resumed to ENABLED");
-    } else if (strncmp(cmd, "home", 4) == 0) {
-        g_telemetry.crtk_state = CRTK_STATE_HOMING;
-        g_telemetry.is_homed = false;
-        snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                 "CRTK: Initiated joint homing sequence");
-    } else if (strncmp(cmd, "clear_fault", 11) == 0) {
-        g_telemetry.crtk_state = CRTK_STATE_DISABLED;
-        snprintf(g_telemetry.last_event_msg, sizeof(g_telemetry.last_event_msg),
-                 "CRTK: Cleared fault, transitioned to DISABLED");
+    } else if (strncmp(cmd, "ack_fault", 9) == 0) {
+        safety_acknowledge_fault(&g_safety_supervisor, "qnx_resmgr");
+    } else {
+        return EINVAL;
     }
 
     _IO_SET_WRITE_NBYTES(ctp, nbytes);
-    return _RESMGR_STATUS(ctp, 0);
+    return EOK;
 }
 
-#endif /* __QNX__ */
+int io_devctl_handler(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb) {
+    int status = iofunc_devctl_default(ctp, msg, ocb);
+    if (status != _RESMGR_DEFAULT) return status;
+
+    switch (msg->i.dcmd) {
+        case DCMD_NEUROSURG_ESTOP:
+            safety_trigger_estop(&g_safety_supervisor, "QNX devctl E-STOP");
+            g_telemetry.crtk_state = CRTK_STATE_FAULT;
+            return EOK;
+        case DCMD_NEUROSURG_GET_SAFETY: {
+            int s = (int)g_safety_supervisor.state;
+            memcpy(_DEVCTL_DATA(msg->o), &s, sizeof(s));
+            msg->o.ret_val = 0;
+            return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(s));
+        }
+        case DCMD_NEUROSURG_ACK_FAULT:
+            safety_acknowledge_fault(&g_safety_supervisor, "qnx_devctl");
+            return EOK;
+        default:
+            return ENOTTY;
+    }
+}
+
+static void* resmgr_dispatch_thread(void *arg) {
+    (void)arg;
+    while (g_resmgr_running && g_system_running) {
+        ctp = dispatch_block(ctp);
+        if (ctp == NULL) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        dispatch_handler(ctp);
+    }
+    return NULL;
+}
 
 int start_resource_manager(void) {
-#ifdef __QNX__
     dpp = dispatch_create();
     if (!dpp) {
         perror("dispatch_create failed");
         return -1;
     }
 
-    iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &connect_funcs,
-                     _RESMGR_IO_NFUNCS, &io_funcs);
+    iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &connect_funcs, _RESMGR_IO_NFUNCS, &io_funcs);
+    connect_funcs.open = io_open_handler;
+    io_funcs.close_ocb = io_close_handler;
     io_funcs.read = io_read_handler;
     io_funcs.write = io_write_handler;
+    io_funcs.devctl = io_devctl_handler;
 
-    iofunc_attr_init(&attr, S_IFCHR | 0666, NULL, NULL);
+    iofunc_attr_init(&attr, S_IFCHR | 0660, NULL, NULL);
 
     resmgr_id = resmgr_attach(dpp, NULL, RESMGR_DEVICE_NAME, _FTYPE_ANY, 0,
                               &connect_funcs, &io_funcs, &attr);
     if (resmgr_id == -1) {
         perror("resmgr_attach failed");
+        dispatch_destroy(dpp);
+        dpp = NULL;
         return -1;
     }
 
     ctp = dispatch_context_alloc(dpp);
-    printf("[QNX ResMgr] %s attached with CRTK state machine.\n", RESMGR_DEVICE_NAME);
+    if (!ctp) {
+        perror("dispatch_context_alloc failed");
+        resmgr_detach(dpp, resmgr_id, _RESMGR_DETACH_ALL);
+        dispatch_destroy(dpp);
+        dpp = NULL;
+        return -1;
+    }
+
+    g_resmgr_running = true;
+    if (pthread_create(&g_resmgr_tid, NULL, resmgr_dispatch_thread, NULL) != 0) {
+        perror("resmgr dispatch thread failed");
+        g_resmgr_running = false;
+        return -1;
+    }
+
+    printf("[QNX ResMgr] Attached %s (mode 0660, dispatch loop active).\n", RESMGR_DEVICE_NAME);
     return 0;
-#else
-    printf("[ResMgr Emulation] Initialized virtual device at %s with CRTK state machine.\n", RESMGR_DEVICE_NAME);
-    return 0;
-#endif
 }
+
+void stop_resource_manager(void) {
+    g_resmgr_running = false;
+    if (dpp && resmgr_id != -1) {
+        resmgr_detach(dpp, resmgr_id, _RESMGR_DETACH_ALL);
+        resmgr_id = -1;
+    }
+    if (ctp) {
+        dispatch_context_free(ctp);
+        ctp = NULL;
+    }
+    if (dpp) {
+        dispatch_destroy(dpp);
+        dpp = NULL;
+    }
+}
+
+#else /* Non-QNX Host (Windows/Linux build) */
+
+int start_resource_manager(void) {
+    printf("[ResMgr Host] %s is QNX-only (not attached on Windows host).\n", RESMGR_DEVICE_NAME);
+    return 0;
+}
+
+void stop_resource_manager(void) {
+    /* No-op on non-QNX host */
+}
+
+#endif /* __QNX__ */
