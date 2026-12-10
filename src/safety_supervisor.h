@@ -1,8 +1,6 @@
 /**
  * @file safety_supervisor.h
  * @brief Independent Safety Supervisor for NeuroSurg-RT.
- * Enforces E-STOP, fault latching, explicit acknowledgement, joint/workspace/torque limits,
- * stale telemetry detection, and watchdog supervision independently of AI perception.
  */
 
 #ifndef NEUROSURG_SAFETY_SUPERVISOR_H
@@ -15,10 +13,10 @@
 #include "rcm_kinematics.h"
 
 typedef enum {
-    SAFETY_STATE_SAFE_IDLE      = 0, /* Non-actuating research default */
-    SAFETY_STATE_MONITORING     = 1, /* Motion authorized, all invariants nominal */
-    SAFETY_STATE_FAULT_LATCHED  = 2, /* Fault detected & latched; requires explicit ack */
-    SAFETY_STATE_ESTOP          = 3  /* Hard emergency stop engaged; requires reset + ack */
+    SAFETY_STATE_SAFE_IDLE      = 0,
+    SAFETY_STATE_MONITORING     = 1,
+    SAFETY_STATE_FAULT_LATCHED  = 2,
+    SAFETY_STATE_ESTOP          = 3
 } safety_state_t;
 
 typedef enum {
@@ -45,6 +43,7 @@ typedef struct {
     bool           fault_latched;
     bool           fault_acknowledged;
     bool           estop_engaged;
+    bool           estop_reset_confirmed;
     bool           motion_authorized;
     uint64_t       last_sensor_ts_ns;
     uint64_t       last_watchdog_kick_ns;
@@ -55,11 +54,9 @@ typedef struct {
 
 void safety_supervisor_init(safety_supervisor_t *sup);
 
-/* Command & Motion Authorization */
 bool safety_validate_cartesian_cmd(const safety_supervisor_t *sup, const vec3_t *cmd, char *err_buf, size_t err_len);
 bool safety_authorize_motion(safety_supervisor_t *sup, bool authorize, char *err_buf, size_t err_len);
 
-/* Independent 1 kHz Supervision Step */
 bool safety_supervisor_step(
     safety_supervisor_t *sup,
     const joint_state_t *joints,
@@ -72,11 +69,22 @@ bool safety_supervisor_step(
     uint64_t now_ns
 );
 
-/* Emergency Stop, Latching & Controlled Recovery */
 void safety_trigger_estop(safety_supervisor_t *sup, const char *reason);
 void safety_latch_fault(safety_supervisor_t *sup, uint32_t fault_bit, const char *reason);
 bool safety_acknowledge_fault(safety_supervisor_t *sup, const char *operator_id);
-bool safety_controlled_recovery(safety_supervisor_t *sup, char *err_buf, size_t err_len);
+bool safety_confirm_estop_reset(safety_supervisor_t *sup, const char *operator_id);
+bool safety_controlled_recovery(
+    safety_supervisor_t *sup,
+    const joint_state_t *joints,
+    const cartesian_pose_t *pose,
+    double rcm_err_mm,
+    double max_rcm_err_mm,
+    uint64_t sensor_ts_ns,
+    bool hal_healthy,
+    uint64_t now_ns,
+    char *err_buf,
+    size_t err_len
+);
 void safety_watchdog_kick(safety_supervisor_t *sup, uint64_t now_ns);
 
 const char* safety_state_name(safety_state_t s);

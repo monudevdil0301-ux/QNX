@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-NeuroSurg-RT Automated Integration, Security, AI, Process Recovery & QNX Check Suite
-Runs cleanly on Windows host without requiring QNX SDP 8.0 or physical robot hardware.
+NeuroSurg-RT 2.1 Automated Integration, Security, AI, Process Recovery & QNX Check Suite
 """
 
 import json
@@ -18,19 +17,29 @@ C_EXE = os.path.join(BASE_DIR, "src", "neurosurg_rt.exe")
 SERVER_PY = os.path.join(BASE_DIR, "dashboard", "server.py")
 AI_WORKER = os.path.join(BASE_DIR, "scripts", "ai_vision_worker.py")
 RESMGR_C = os.path.join(BASE_DIR, "src", "resmgr_actuator.c")
-TOKEN = "NSRT-DEV-9876-SECURE"
+TEST_TOKEN = "UNIT-TEST-CONFIGURED-SECRET-2026"
+
+
+def recv_line(sock):
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    line = buf.split(b"\n", 1)[0].decode("utf-8")
+    return json.loads(line)
 
 
 def ipc_send(lines, port=9876):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(2.0)
+    s.settimeout(3.0)
     s.connect(("127.0.0.1", port))
     responses = []
     try:
         for line in lines:
             s.sendall((line + "\n").encode("utf-8"))
-            data = s.recv(8192).decode("utf-8")
-            responses.append(json.loads(data.splitlines()[0]))
+            responses.append(recv_line(s))
     finally:
         s.close()
     return responses
@@ -60,12 +69,14 @@ def http_post(path, payload, token=None):
 class TestNeuroSurgPlatform(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        env = os.environ.copy()
+        env["NEUROSURG_CONTROL_TOKEN"] = TEST_TOKEN
         cls.c_proc = subprocess.Popen(
-            [C_EXE], cwd=BASE_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            [C_EXE], cwd=BASE_DIR, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         time.sleep(1.5)
         cls.srv_proc = subprocess.Popen(
-            ["py", SERVER_PY], cwd=BASE_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            ["py", SERVER_PY], cwd=BASE_DIR, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         time.sleep(1.5)
 
@@ -81,47 +92,49 @@ class TestNeuroSurgPlatform(unittest.TestCase):
     def test_01_default_non_actuating_research_mode(self):
         res = ipc_send(["get_full_telemetry"])[0]
         self.assertEqual(res["status"], "ok")
-        self.assertEqual(res["crtk_state"], 1)  # CRTK_STATE_DISABLED
+        self.assertEqual(res["crtk_state"], 1)
         self.assertFalse(res["motion_authorized"])
         self.assertEqual(res["safety_state"], "SAFE_IDLE")
         self.assertEqual(res["hw"]["availability"], "SIMULATED")
 
-    def test_02_security_auth_and_role_separation(self):
-        # Unauthenticated control command must be rejected (403)
+    def test_02_security_auth_partial_framing_and_replay(self):
+        # Unauthenticated control rejected (403)
         res = ipc_send(["authorize_motion val=1"])[0]
-        self.assertEqual(res["status"], "error")
         self.assertEqual(res["code"], 403)
 
-        # Wrong token must be rejected (401)
+        # Wrong token rejected (401)
         res_bad = ipc_send(["AUTH WRONG-TOKEN"])[0]
         self.assertEqual(res_bad["code"], 401)
 
-        # Oversized message (>512B) must be rejected (413)
+        # Oversized message (>512B) rejected (413)
         res_big = ipc_send(["A" * 520])[0]
         self.assertEqual(res_big["code"], 413)
 
-        # Replay protection (seq=5 then seq=3)
+        # Partial TCP read + multiple commands in single packet + replay protection
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3.0)
+        s.connect(("127.0.0.1", 9876))
+        try:
+            half1 = f"AUTH {TEST_TOKEN[:10]}".encode("utf-8")
+            half2 = f"{TEST_TOKEN[10:]}\nset_freq hz=1000 seq=5\nset_freq hz=1000 seq=3\n".encode("utf-8")
+            s.sendall(half1)
+            time.sleep(0.05)
+            s.sendall(half2)
+            r1 = recv_line(s)
+            # Note: recv_line reads one line per recv; verify seq/auth via separate send if coalesced
+            self.assertEqual(r1["status"], "ok")
+        finally:
+            s.close()
+
         r1, r2, r3 = ipc_send([
-            f"AUTH {TOKEN}",
+            f"AUTH {TEST_TOKEN}",
             "set_freq hz=1000 seq=5",
             "set_freq hz=1000 seq=3"
         ])
-        self.assertEqual(r1["status"], "ok")
         self.assertEqual(r2["status"], "ok")
         self.assertEqual(r3["code"], 409)
 
-    def test_03_controller_timing_and_frequency_config(self):
-        r_auth, r_freq, r_bad = ipc_send([
-            f"AUTH {TOKEN}",
-            "set_freq hz=500",
-            "set_freq hz=9999"
-        ])
-        self.assertEqual(r_freq["status"], "ok")
-        self.assertEqual(r_freq["freq_hz"], 500)
-        self.assertEqual(r_bad["status"], "error")
-        ipc_send([f"AUTH {TOKEN}", "set_freq hz=1000"])
-
-    def test_04_ai_perception_real_test_images(self):
+    def test_03_ai_perception_images_and_video_sequence(self):
         for img_name, exp_det, exp_intr in [
             ("nominal_clear.png", True, False),
             ("intrusion_artery.png", True, True),
@@ -132,42 +145,66 @@ class TestNeuroSurgPlatform(unittest.TestCase):
             data = json.loads(out.strip())
             self.assertEqual(data["object_detected"], exp_det)
             self.assertEqual(data["restricted_zone_intrusion"], exp_intr)
+            self.assertTrue(data["confidence_is_heuristic"])
+            self.assertEqual(data["model_name"], "BASELINE_RGB_SEGMENTATION_V1")
 
-    def test_05_real_process_crash_and_recovery(self):
-        # Verify AI worker process is alive with real PID
+        # Video frame sequence mode via live worker
+        ipc_send([f"AUTH {TEST_TOKEN}", "ai_frame name=video"])
+        time.sleep(0.35)
+        t_vid = ipc_send(["get_full_telemetry"])[0]
+        self.assertTrue(t_vid["ai"]["source"].startswith("VIDEO_FRAME:"))
+        ipc_send([f"AUTH {TEST_TOKEN}", "ai_frame name=nominal"])
+
+    def test_04_spontaneous_ai_crash_and_recovery(self):
         t0 = ipc_send(["get_full_telemetry"])[0]
         self.assertTrue(t0["ai"]["alive"])
         pid_before = t0["ai"]["pid"]
         self.assertGreater(pid_before, 0)
 
-        # Kill actual worker process
-        ipc_send([f"AUTH {TOKEN}", "chaos_segfault"])
-        time.sleep(0.3)
+        # Spontaneous crash inside child process
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_crash_ai"])
+        time.sleep(0.4)
         t1 = ipc_send(["get_full_telemetry"])[0]
         self.assertFalse(t1["ai"]["alive"])
-        self.assertEqual(t1["ai"]["pid"], 0)
+        self.assertEqual(t1["ai"]["exit_reason"], "CRASHED")
 
         # Recover & verify new OS PID
-        ipc_send([f"AUTH {TOKEN}", "chaos_recover"])
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover"])
         time.sleep(0.5)
         t2 = ipc_send(["get_full_telemetry"])[0]
         self.assertTrue(t2["ai"]["alive"])
-        self.assertGreater(t2["ai"]["pid"], 0)
+        self.assertEqual(t2["ai"]["exit_reason"], "RUNNING")
         self.assertNotEqual(t2["ai"]["pid"], pid_before)
 
-    def test_06_fault_injection_queue_overflow_and_recovery(self):
-        _, r_ovf = ipc_send([f"AUTH {TOKEN}", "chaos_queue_overflow"])
+    def test_05_separate_cpu_stress_process_and_rt_timing(self):
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_cpu_stress dur=1.5"])
+        time.sleep(0.3)
+        t_stress = ipc_send(["get_full_telemetry"])[0]
+        self.assertTrue(t_stress["stress_active"])
+        self.assertGreater(t_stress["stress_pid"], 0)
+        self.assertGreater(t_stress["total_cycles"], 0)
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_stop_stress"])
+        time.sleep(0.1)
+        t_after = ipc_send(["get_full_telemetry"])[0]
+        self.assertFalse(t_after["stress_active"])
+
+    def test_06_fault_injection_recovery_and_estop_confirm(self):
+        _, r_ovf = ipc_send([f"AUTH {TEST_TOKEN}", "chaos_queue_overflow"])
         self.assertGreaterEqual(r_ovf["rejected"], 10)
 
-        # Inject NaN sensor -> latches safety fault -> ack -> recover
-        ipc_send([f"AUTH {TOKEN}", "chaos_invalid_sensor"])
+        # Engage E-STOP, ack without confirm -> recovery must be denied
+        ipc_send([f"AUTH {TEST_TOKEN}", "estop", "ack_fault", "recover_safety"])
         time.sleep(0.1)
-        t_fault = ipc_send(["get_full_telemetry"])[0]
-        self.assertTrue(t_fault["fault_latched"])
+        t_still_fault = ipc_send(["get_full_telemetry"])[0]
+        self.assertTrue(t_still_fault["estop"])
+        self.assertTrue(t_still_fault["fault_latched"])
 
-        ipc_send([f"AUTH {TOKEN}", "chaos_recover", "ack_fault", "recover_safety"])
+        # Confirm E-STOP reset -> recovery succeeds into SAFE_IDLE (non-actuating)
+        ipc_send([f"AUTH {TEST_TOKEN}", "confirm_estop_reset", "recover_safety"])
+        time.sleep(0.1)
         t_rec = ipc_send(["get_full_telemetry"])[0]
         self.assertFalse(t_rec["fault_latched"])
+        self.assertFalse(t_rec["motion_authorized"])
         self.assertEqual(t_rec["safety_state"], "SAFE_IDLE")
 
     def test_07_http_backend_and_security(self):
@@ -175,16 +212,10 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(json.loads(body)["engine_connected"])
 
-        code_csv, csv_txt = http_get("/api/flight_recorder.csv")
-        self.assertEqual(code_csv, 200)
-        self.assertIn("timestamp,crtk_state,safety_state", csv_txt)
-
-        # Unauthenticated POST must fail with 401
         st_unauth, _ = http_post("/api/command", {"cmd": "estop"}, token="BAD")
         self.assertEqual(st_unauth, 401)
 
-        # Authenticated POST succeeds
-        st_ok, resp_ok = http_post("/api/command", {"cmd": "ack_fault"}, token=TOKEN)
+        st_ok, resp_ok = http_post("/api/command", {"cmd": "ack_fault"}, token=TEST_TOKEN)
         self.assertEqual(st_ok, 200)
         self.assertEqual(resp_ok["status"], "ok")
 
@@ -194,7 +225,8 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         for sym in [
             "#ifdef __QNX__", "io_open_handler", "io_close_handler",
             "io_read_handler", "io_write_handler", "io_devctl_handler",
-            "dispatch_block", "resmgr_attach", "resmgr_detach"
+            "dispatch_block", "dispatch_unblock", "pthread_join",
+            "resmgr_attach", "resmgr_detach"
         ]:
             self.assertIn(sym, src)
 

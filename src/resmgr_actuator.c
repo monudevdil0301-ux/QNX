@@ -1,9 +1,9 @@
 /**
  * @file resmgr_actuator.c
  * @brief QNX SDP 8.0 Resource Manager exposing /dev/safe_actuator.
- * Implements open, close, read, write, devctl, dispatch loop, and clean shutdown
- * using documented QNX 8.0 APIs (#ifdef __QNX__).
- * On non-QNX hosts, clearly reports HOST_STUB_UNATTACHED without faking QNX APIs.
+ * Implements documented QNX 8.0 callbacks, lock-free snapshot reads,
+ * and safe unblock + join shutdown sequence (#ifdef __QNX__).
+ * QNX compilation/execution requires qcc on a QNX SDP 8.0 host (UNVERIFIED on Windows).
  */
 
 #include <stdio.h>
@@ -16,56 +16,8 @@
 #include "common.h"
 #include "safety_supervisor.h"
 
-extern safety_supervisor_t g_safety_supervisor;
 extern volatile bool g_system_running;
-
-/* Global In-Memory Shared Telemetry (Defaults to Non-Actuating Research Mode) */
-system_telemetry_t g_telemetry = {
-    .timestamp_ns = 0,
-    .crtk_state = CRTK_STATE_DISABLED,
-    .is_homed = true,
-    .is_busy = false,
-    .motion_authorized = false,
-    .cartesian = { .x = 0.0, .y = 0.0, .z = 120.0, .roll = 0.0, .pitch = 0.0, .yaw = 0.0, .velocity = 0.0, .force_mag = 0.05 },
-    .joints = {
-        .q = { 0.0, 1.570796, 120.0, 0.0, 0.0, 0.0, 0.35 },
-        .qd = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
-        .tau = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
-    },
-    .jitter = {
-        .total_cycles = 0,
-        .target_freq_hz = 1000,
-        .expected_interval_us = 1000.0,
-        .current_interval_us = 1000.0,
-        .min_interval_us = 0.0,
-        .max_interval_us = 0.0,
-        .avg_interval_us = 1000.0,
-        .jitter_us = 0.0,
-        .exec_time_us = 0.0,
-        .max_exec_time_us = 0.0,
-        .missed_deadlines = 0,
-        .timing_mode = "INITIALIZING"
-    },
-    .ai = {
-        .worker_alive = false,
-        .worker_pid = 0,
-        .last_frame_ts_ns = 0,
-        .heartbeat_age_ms = 0,
-        .frames_processed = 0,
-        .object_detected = false,
-        .confidence = 0.0,
-        .restricted_zone_intrusion = false,
-        .obstacle_distance_mm = 999.0,
-        .source_label = "INITIALIZING",
-        .last_hazard_event = "Awaiting AI perception worker"
-    },
-    .safety_margin_mm = 12.0,
-    .cpu_load_rt_domain = 0.0f,
-    .cpu_load_ai_domain = 0.0f,
-    .active_processes = 1,
-    .recovery_count = 0,
-    .last_event_msg = "System initialized in CRTK DISABLED (non-actuating research mode)."
-};
+bool rt_submit_command_int(int cmd_type, int int_val, const char *str_val);
 
 qnx_state_table_t g_state_table = {
     .head_idx = 0,
@@ -79,19 +31,19 @@ qnx_state_table_t g_state_table = {
 #include <sys/resmgr.h>
 #include <devctl.h>
 
-/* Custom QNX devctl command codes for /dev/safe_actuator */
-#define DCMD_NEUROSURG_ESTOP        __DIOF(_DCMD_MISC, 1, int)
+#define DCMD_NEUROSURG_ESTOP        __DION(_DCMD_MISC, 1)
 #define DCMD_NEUROSURG_GET_SAFETY   __DIOF(_DCMD_MISC, 2, int)
 #define DCMD_NEUROSURG_ACK_FAULT    __DION(_DCMD_MISC, 3)
 
 static resmgr_connect_funcs_t  connect_funcs;
 static resmgr_io_funcs_t       io_funcs;
 static iofunc_attr_t           attr;
-static dispatch_t              *dpp = NULL;
-static dispatch_context_t      *ctp = NULL;
-static int                     resmgr_id = -1;
+static dispatch_t              *g_dpp = NULL;
+static dispatch_context_t      *g_dispatch_ctp = NULL;
+static int                     g_resmgr_id = -1;
 static pthread_t               g_resmgr_tid;
 static volatile bool           g_resmgr_running = false;
+static bool                    g_resmgr_thread_started = false;
 
 int io_open_handler(resmgr_context_t *ctp, io_open_t *msg, RESMGR_HANDLE_T *handle, void *extra) {
     return iofunc_open_default(ctp, msg, handle, extra);
@@ -109,16 +61,21 @@ int io_read_handler(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb) {
         return ENOSYS;
     }
 
+    system_telemetry_t snap;
+    if (!telemetry_snapshot_read(&snap)) {
+        return EAGAIN;
+    }
+
     char buffer[1024];
     snprintf(buffer, sizeof(buffer),
-        "{\"crtk_state\":%d,\"safety_state\":\"%s\",\"motion_authorized\":%s,"
+        "{\"crtk_state\":%d,\"safety_state\":%d,\"motion_authorized\":%s,"
         "\"pos\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},\"jitter_us\":%.2f,\"missed_deadlines\":%u}\n",
-        g_telemetry.crtk_state,
-        safety_state_name(g_safety_supervisor.state),
-        g_telemetry.motion_authorized ? "true" : "false",
-        g_telemetry.cartesian.x, g_telemetry.cartesian.y, g_telemetry.cartesian.z,
-        g_telemetry.jitter.jitter_us,
-        g_telemetry.jitter.missed_deadlines
+        snap.crtk_state,
+        snap.safety_state,
+        snap.motion_authorized ? "true" : "false",
+        snap.cartesian.x, snap.cartesian.y, snap.cartesian.z,
+        snap.jitter.jitter_us,
+        snap.jitter.missed_deadlines
     );
 
     size_t len = strlen(buffer);
@@ -155,13 +112,11 @@ int io_write_handler(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) 
     cmd[nbytes] = '\0';
 
     if (strncmp(cmd, "estop", 5) == 0) {
-        safety_trigger_estop(&g_safety_supervisor, "QNX resmgr E-STOP");
-        g_telemetry.crtk_state = CRTK_STATE_FAULT;
+        rt_submit_command_int(6 /* CMD_ESTOP */, 0, "qnx_resmgr");
     } else if (strncmp(cmd, "disable", 7) == 0) {
-        safety_authorize_motion(&g_safety_supervisor, false, NULL, 0);
-        g_telemetry.crtk_state = CRTK_STATE_DISABLED;
+        rt_submit_command_int(4 /* CMD_CRTK_STATE */, CRTK_STATE_DISABLED, "disable");
     } else if (strncmp(cmd, "ack_fault", 9) == 0) {
-        safety_acknowledge_fault(&g_safety_supervisor, "qnx_resmgr");
+        rt_submit_command_int(7 /* CMD_ACK_FAULT */, 0, "qnx_resmgr");
     } else {
         return EINVAL;
     }
@@ -176,17 +131,18 @@ int io_devctl_handler(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb
 
     switch (msg->i.dcmd) {
         case DCMD_NEUROSURG_ESTOP:
-            safety_trigger_estop(&g_safety_supervisor, "QNX devctl E-STOP");
-            g_telemetry.crtk_state = CRTK_STATE_FAULT;
+            rt_submit_command_int(6 /* CMD_ESTOP */, 0, "qnx_devctl");
             return EOK;
         case DCMD_NEUROSURG_GET_SAFETY: {
-            int s = (int)g_safety_supervisor.state;
+            system_telemetry_t snap;
+            if (!telemetry_snapshot_read(&snap)) return EAGAIN;
+            int s = snap.safety_state;
             memcpy(_DEVCTL_DATA(msg->o), &s, sizeof(s));
             msg->o.ret_val = 0;
             return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(s));
         }
         case DCMD_NEUROSURG_ACK_FAULT:
-            safety_acknowledge_fault(&g_safety_supervisor, "qnx_devctl");
+            rt_submit_command_int(7 /* CMD_ACK_FAULT */, 0, "qnx_devctl");
             return EOK;
         default:
             return ENOTTY;
@@ -195,20 +151,22 @@ int io_devctl_handler(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb
 
 static void* resmgr_dispatch_thread(void *arg) {
     (void)arg;
+    dispatch_context_t *ctx = g_dispatch_ctp;
     while (g_resmgr_running && g_system_running) {
-        ctp = dispatch_block(ctp);
-        if (ctp == NULL) {
-            if (errno == EINTR) continue;
+        dispatch_context_t *ready = dispatch_block(ctx);
+        if (ready == NULL) {
+            if (errno == EINTR && g_resmgr_running) continue;
             break;
         }
-        dispatch_handler(ctp);
+        ctx = ready;
+        dispatch_handler(ctx);
     }
     return NULL;
 }
 
 int start_resource_manager(void) {
-    dpp = dispatch_create();
-    if (!dpp) {
+    g_dpp = dispatch_create();
+    if (!g_dpp) {
         perror("dispatch_create failed");
         return -1;
     }
@@ -222,21 +180,22 @@ int start_resource_manager(void) {
 
     iofunc_attr_init(&attr, S_IFCHR | 0660, NULL, NULL);
 
-    resmgr_id = resmgr_attach(dpp, NULL, RESMGR_DEVICE_NAME, _FTYPE_ANY, 0,
-                              &connect_funcs, &io_funcs, &attr);
-    if (resmgr_id == -1) {
+    g_resmgr_id = resmgr_attach(g_dpp, NULL, RESMGR_DEVICE_NAME, _FTYPE_ANY, 0,
+                                &connect_funcs, &io_funcs, &attr);
+    if (g_resmgr_id == -1) {
         perror("resmgr_attach failed");
-        dispatch_destroy(dpp);
-        dpp = NULL;
+        dispatch_destroy(g_dpp);
+        g_dpp = NULL;
         return -1;
     }
 
-    ctp = dispatch_context_alloc(dpp);
-    if (!ctp) {
+    g_dispatch_ctp = dispatch_context_alloc(g_dpp);
+    if (!g_dispatch_ctp) {
         perror("dispatch_context_alloc failed");
-        resmgr_detach(dpp, resmgr_id, _RESMGR_DETACH_ALL);
-        dispatch_destroy(dpp);
-        dpp = NULL;
+        resmgr_detach(g_dpp, g_resmgr_id, _RESMGR_DETACH_ALL);
+        g_resmgr_id = -1;
+        dispatch_destroy(g_dpp);
+        g_dpp = NULL;
         return -1;
     }
 
@@ -244,30 +203,44 @@ int start_resource_manager(void) {
     if (pthread_create(&g_resmgr_tid, NULL, resmgr_dispatch_thread, NULL) != 0) {
         perror("resmgr dispatch thread failed");
         g_resmgr_running = false;
+        dispatch_context_free(g_dispatch_ctp);
+        g_dispatch_ctp = NULL;
+        resmgr_detach(g_dpp, g_resmgr_id, _RESMGR_DETACH_ALL);
+        g_resmgr_id = -1;
+        dispatch_destroy(g_dpp);
+        g_dpp = NULL;
         return -1;
     }
-
+    g_resmgr_thread_started = true;
     printf("[QNX ResMgr] Attached %s (mode 0660, dispatch loop active).\n", RESMGR_DEVICE_NAME);
     return 0;
 }
 
 void stop_resource_manager(void) {
     g_resmgr_running = false;
-    if (dpp && resmgr_id != -1) {
-        resmgr_detach(dpp, resmgr_id, _RESMGR_DETACH_ALL);
-        resmgr_id = -1;
+    if (g_dispatch_ctp) {
+        /* Unblock dispatch_block() safely before joining */
+        dispatch_unblock(g_dispatch_ctp);
     }
-    if (ctp) {
-        dispatch_context_free(ctp);
-        ctp = NULL;
+    if (g_resmgr_thread_started) {
+        pthread_join(g_resmgr_tid, NULL);
+        g_resmgr_thread_started = false;
     }
-    if (dpp) {
-        dispatch_destroy(dpp);
-        dpp = NULL;
+    if (g_dpp && g_resmgr_id != -1) {
+        resmgr_detach(g_dpp, g_resmgr_id, _RESMGR_DETACH_ALL);
+        g_resmgr_id = -1;
+    }
+    if (g_dispatch_ctp) {
+        dispatch_context_free(g_dispatch_ctp);
+        g_dispatch_ctp = NULL;
+    }
+    if (g_dpp) {
+        dispatch_destroy(g_dpp);
+        g_dpp = NULL;
     }
 }
 
-#else /* Non-QNX Host (Windows/Linux build) */
+#else /* Non-QNX Host */
 
 int start_resource_manager(void) {
     printf("[ResMgr Host] %s is QNX-only (not attached on Windows host).\n", RESMGR_DEVICE_NAME);
@@ -275,7 +248,6 @@ int start_resource_manager(void) {
 }
 
 void stop_resource_manager(void) {
-    /* No-op on non-QNX host */
 }
 
 #endif /* __QNX__ */

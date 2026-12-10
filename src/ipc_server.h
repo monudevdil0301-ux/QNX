@@ -1,7 +1,7 @@
 /**
  * @file ipc_server.h
  * @brief Loopback-restricted, authenticated TCP IPC Server for NeuroSurg-RT (Port 9876).
- * Separates read-only monitoring from privileged control commands.
+ * Requires NEUROSURG_CONTROL_TOKEN (>= 16 chars) for privileged control.
  */
 
 #ifndef NEUROSURG_IPC_SERVER_H
@@ -11,9 +11,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define IPC_SERVER_PORT        9876
-#define IPC_MAX_MSG_LEN        512
-#define IPC_DEFAULT_TOKEN      "NSRT-DEV-9876-SECURE"
+#define IPC_SERVER_PORT   9876
+#define IPC_MAX_MSG_LEN   512
+#define IPC_MAX_CLIENTS   16
+#define IPC_MIN_TOKEN_LEN 16
 
 int start_ipc_server(void);
 void stop_ipc_server(void);

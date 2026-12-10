@@ -224,6 +224,7 @@
         <div class="btn-row">
           <button class="btn btn-danger" onclick="sendPrivileged('estop')">Engage E-STOP</button>
           <button class="btn btn-warn" onclick="sendPrivileged('ack_fault')">Acknowledge Fault</button>
+          <button class="btn btn-warn" onclick="sendPrivileged('confirm_estop_reset')">Confirm E-STOP Reset</button>
           <button class="btn btn-ok" onclick="sendPrivileged('recover_safety')">Controlled Recovery to SAFE_IDLE</button>
           <button class="btn btn-ok" onclick="sendPrivileged('authorize_motion val=1')">Authorize Motion</button>
         </div>
@@ -251,6 +252,7 @@
         <div class="btn-row">
           <button class="btn btn-ok" onclick="sendPrivileged('ai_frame name=nominal')">Test Frame: Nominal Clear</button>
           <button class="btn btn-danger" onclick="sendPrivileged('ai_frame name=intrusion')">Test Frame: Artery Intrusion</button>
+          <button class="btn" onclick="sendPrivileged('ai_frame name=video')">Test Source: Video Sequence</button>
           <button class="btn btn-warn" onclick="sendPrivileged('ai_frame name=corrupt')">Test Frame: Blank/Corrupt</button>
           <button class="btn" onclick="sendPrivileged('ai_frame name=missing')">Test Frame: Missing Camera</button>
         </div>
@@ -312,8 +314,9 @@
           <span class="tag tag-research">PRIVILEGED CONTROL</span>
         </div>
         <div class="btn-row">
-          <button class="btn btn-danger" onclick="sendPrivileged('chaos_segfault')">Kill AI Worker Process</button>
-          <button class="btn btn-danger" onclick="sendPrivileged('chaos_cpu_storm')">Inject Non-RT CPU Stress</button>
+          <button class="btn btn-danger" onclick="sendPrivileged('chaos_terminate_ai')">Terminate AI Worker</button>
+          <button class="btn btn-danger" onclick="sendPrivileged('chaos_crash_ai')">Trigger Spontaneous AI Crash</button>
+          <button class="btn btn-danger" onclick="sendPrivileged('chaos_cpu_stress dur=3.0')">Run CPU Stress Process (3s)</button>
           <button class="btn btn-danger" onclick="sendPrivileged('chaos_invalid_sensor')">Inject NaN Sensor Fault</button>
           <button class="btn btn-danger" onclick="sendPrivileged('chaos_stale_sensor')">Inject Stale Sensor</button>
           <button class="btn btn-danger" onclick="sendPrivileged('chaos_comm_timeout')">Inject HAL Comm Timeout</button>
@@ -375,7 +378,7 @@
         </div>
         <div style="margin-bottom:10px;">
           <label class="mono" style="font-size:12px;">Control Auth Token (<code>X-Auth-Token</code>): </label>
-          <input id="inpToken" type="password" value="NSRT-DEV-9876-SECURE" style="width:240px;">
+          <input id="inpToken" type="password" value="" placeholder="Enter configured NEUROSURG_CONTROL_TOKEN" style="width:280px;">
         </div>
         <pre id="cfgJson" class="mono" style="background:#070b14; padding:10px; border-radius:6px; font-size:12px; overflow:auto;">Loading...</pre>
       </div>

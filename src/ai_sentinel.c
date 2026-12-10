@@ -1,9 +1,9 @@
 /**
  * @file ai_sentinel.c
  * @brief Modular AI Perception Supervisor Interface (Isolated Worker Process).
- * Spawns and monitors the external AI perception worker process, parses real
- * timestamped JSON detections over pipe IPC, and detects process crash/staleness.
- * Never fabricates camera detections; remains decoupled from core safety supervisor.
+ * Uses waitpid(WNOHANG) on POSIX/QNX and GetExitCodeProcess on Windows to distinguish
+ * normal exit, intentional termination, and unexpected worker crash.
+ * Publishes perception state exclusively through C11 seqlock ai_mailbox_publish().
  */
 
 #include <stdio.h>
@@ -13,8 +13,19 @@
 #include <unistd.h>
 #include "common.h"
 
-extern system_telemetry_t g_telemetry;
 extern volatile bool g_system_running;
+
+static ai_perception_state_t g_local_ai = {
+    .worker_alive = false,
+    .worker_pid = 0,
+    .obstacle_distance_mm = 999.0,
+    .exit_reason = "INIT",
+    .model_name = "BASELINE_RGB_SEGMENTATION_V1",
+    .source_label = "INITIALIZING",
+    .last_hazard_event = "Awaiting AI perception worker"
+};
+
+static volatile bool g_intentional_stop = false;
 
 #ifdef _WIN32
 #include <windows.h>
@@ -31,8 +42,6 @@ static pid_t g_ai_pid       = -1;
 static int   g_ai_stdout_rd = -1;
 static int   g_ai_stdin_wr  = -1;
 #endif
-
-static volatile bool g_allow_respawn = true;
 
 static bool parse_json_bool(const char *json, const char *key, bool def_val) {
     char pat[64];
@@ -72,11 +81,12 @@ static void parse_json_string(const char *json, const char *key, char *out, size
 }
 
 bool ai_spawn_worker(void) {
+    g_intentional_stop = false;
 #ifdef _WIN32
     if (g_ai_proc_handle != NULL) {
         DWORD code = 0;
         if (GetExitCodeProcess(g_ai_proc_handle, &code) && code == STILL_ACTIVE) {
-            return true; /* Already running */
+            return true;
         }
         CloseHandle(g_ai_proc_handle);
         g_ai_proc_handle = NULL;
@@ -101,7 +111,6 @@ bool ai_spawn_worker(void) {
     si.hStdError  = out_wr;
     si.hStdInput  = in_rd;
 
-    /* Try relative path from repo root or src/ */
     char cmd_line[] = "py scripts/ai_vision_worker.py";
     BOOL ok = CreateProcessA(NULL, cmd_line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     if (!ok) {
@@ -115,9 +124,10 @@ bool ai_spawn_worker(void) {
     if (!ok) {
         CloseHandle(out_rd);
         CloseHandle(in_wr);
-        g_telemetry.ai.worker_alive = false;
-        g_telemetry.ai.worker_pid = 0;
-        snprintf(g_telemetry.ai.source_label, sizeof(g_telemetry.ai.source_label), "WORKER_SPAWN_FAILED");
+        g_local_ai.worker_alive = false;
+        g_local_ai.worker_pid = 0;
+        snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "SPAWN_FAILED");
+        ai_mailbox_publish(&g_local_ai);
         return false;
     }
 
@@ -127,9 +137,11 @@ bool ai_spawn_worker(void) {
     g_ai_stdout_rd = out_rd;
     g_ai_stdin_wr  = in_wr;
 
-    g_telemetry.ai.worker_alive = true;
-    g_telemetry.ai.worker_pid = (int)g_ai_pid;
-    g_telemetry.ai.heartbeat_age_ms = 0;
+    g_local_ai.worker_alive = true;
+    g_local_ai.worker_pid = (int)g_ai_pid;
+    g_local_ai.heartbeat_age_ms = 0;
+    snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "RUNNING");
+    ai_mailbox_publish(&g_local_ai);
     return true;
 #else
     if (g_ai_pid > 0) return true;
@@ -155,17 +167,19 @@ bool ai_spawn_worker(void) {
     g_ai_pid = pid;
     g_ai_stdout_rd = out_p[0];
     g_ai_stdin_wr = in_p[1];
-    g_telemetry.ai.worker_alive = true;
-    g_telemetry.ai.worker_pid = (int)g_ai_pid;
+    g_local_ai.worker_alive = true;
+    g_local_ai.worker_pid = (int)g_ai_pid;
+    snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "RUNNING");
+    ai_mailbox_publish(&g_local_ai);
     return true;
 #endif
 }
 
 bool ai_kill_worker(void) {
-    g_allow_respawn = false;
+    g_intentional_stop = true;
 #ifdef _WIN32
     if (g_ai_proc_handle != NULL) {
-        TerminateProcess(g_ai_proc_handle, 137);
+        TerminateProcess(g_ai_proc_handle, 15);
         WaitForSingleObject(g_ai_proc_handle, 500);
         CloseHandle(g_ai_proc_handle);
         g_ai_proc_handle = NULL;
@@ -182,23 +196,21 @@ bool ai_kill_worker(void) {
     if (g_ai_stdout_rd >= 0) { close(g_ai_stdout_rd); g_ai_stdout_rd = -1; }
     if (g_ai_stdin_wr >= 0)  { close(g_ai_stdin_wr);  g_ai_stdin_wr  = -1; }
 #endif
-    g_telemetry.ai.worker_alive = false;
-    g_telemetry.ai.worker_pid = 0;
-    g_telemetry.ai.object_detected = false;
-    g_telemetry.ai.confidence = 0.0;
-    snprintf(g_telemetry.ai.source_label, sizeof(g_telemetry.ai.source_label), "WORKER_TERMINATED");
+    g_local_ai.worker_alive = false;
+    g_local_ai.worker_pid = 0;
+    g_local_ai.object_detected = false;
+    g_local_ai.confidence = 0.0;
+    snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "TERMINATED");
+    snprintf(g_local_ai.source_label, sizeof(g_local_ai.source_label), "WORKER_TERMINATED");
+    ai_mailbox_publish(&g_local_ai);
     return true;
 }
 
 bool ai_recover_worker(void) {
-    g_allow_respawn = true;
     return ai_spawn_worker();
 }
 
-bool ai_set_test_frame(const char *frame_key) {
-    if (!frame_key) return false;
-    char cmd[128];
-    snprintf(cmd, sizeof(cmd), "FRAME %s\n", frame_key);
+static bool write_worker_stdin(const char *cmd) {
 #ifdef _WIN32
     if (!g_ai_stdin_wr) return false;
     DWORD written = 0;
@@ -209,25 +221,39 @@ bool ai_set_test_frame(const char *frame_key) {
 #endif
 }
 
+bool ai_set_test_frame(const char *frame_key) {
+    if (!frame_key) return false;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "FRAME %s\n", frame_key);
+    return write_worker_stdin(cmd);
+}
+
+bool ai_trigger_worker_crash(void) {
+    g_intentional_stop = false;
+    return write_worker_stdin("CRASH\n");
+}
+
 static void process_ai_json_line(const char *line) {
     if (!line || line[0] != '{') return;
-    g_telemetry.ai.last_frame_ts_ns = neurosurg_monotonic_ns();
-    g_telemetry.ai.heartbeat_age_ms = 0;
-    g_telemetry.ai.frames_processed++;
-    g_telemetry.ai.object_detected = parse_json_bool(line, "object_detected", false);
-    g_telemetry.ai.confidence = parse_json_double(line, "confidence", 0.0);
-    g_telemetry.ai.detected_x_mm = parse_json_double(line, "x_mm", 0.0);
-    g_telemetry.ai.detected_y_mm = parse_json_double(line, "y_mm", 0.0);
-    g_telemetry.ai.detected_z_mm = parse_json_double(line, "z_mm", 120.0);
-    g_telemetry.ai.obstacle_distance_mm = parse_json_double(line, "obstacle_distance_mm", 999.0);
-    g_telemetry.ai.restricted_zone_intrusion = parse_json_bool(line, "restricted_zone_intrusion", false);
-    parse_json_string(line, "source_label", g_telemetry.ai.source_label, sizeof(g_telemetry.ai.source_label));
-    parse_json_string(line, "hazard_event", g_telemetry.ai.last_hazard_event, sizeof(g_telemetry.ai.last_hazard_event));
+    g_local_ai.last_frame_ts_ns = neurosurg_monotonic_ns();
+    g_local_ai.heartbeat_age_ms = 0;
+    g_local_ai.frames_processed++;
+    g_local_ai.object_detected = parse_json_bool(line, "object_detected", false);
+    g_local_ai.confidence = parse_json_double(line, "confidence", 0.0);
+    g_local_ai.confidence_is_heuristic = parse_json_bool(line, "confidence_is_heuristic", true);
+    g_local_ai.detected_x_mm = parse_json_double(line, "x_mm", 0.0);
+    g_local_ai.detected_y_mm = parse_json_double(line, "y_mm", 0.0);
+    g_local_ai.detected_z_mm = parse_json_double(line, "z_mm", 120.0);
+    g_local_ai.obstacle_distance_mm = parse_json_double(line, "obstacle_distance_mm", 999.0);
+    g_local_ai.restricted_zone_intrusion = parse_json_bool(line, "restricted_zone_intrusion", false);
+    parse_json_string(line, "model_name", g_local_ai.model_name, sizeof(g_local_ai.model_name));
+    parse_json_string(line, "source_label", g_local_ai.source_label, sizeof(g_local_ai.source_label));
+    parse_json_string(line, "hazard_event", g_local_ai.last_hazard_event, sizeof(g_local_ai.last_hazard_event));
+    ai_mailbox_publish(&g_local_ai);
 }
 
 void* ai_sentinel_thread(void* arg) {
     (void)arg;
-    snprintf(g_telemetry.ai.source_label, sizeof(g_telemetry.ai.source_label), "INITIALIZING");
     ai_spawn_worker();
 
     char line_buf[1024];
@@ -255,9 +281,20 @@ void* ai_sentinel_thread(void* arg) {
             } else {
                 DWORD exit_code = 0;
                 if (GetExitCodeProcess(g_ai_proc_handle, &exit_code) && exit_code != STILL_ACTIVE) {
-                    g_telemetry.ai.worker_alive = false;
-                    g_telemetry.ai.worker_pid = 0;
-                    snprintf(g_telemetry.ai.source_label, sizeof(g_telemetry.ai.source_label), "WORKER_CRASHED");
+                    g_local_ai.worker_alive = false;
+                    g_local_ai.worker_pid = 0;
+                    g_local_ai.object_detected = false;
+                    g_local_ai.confidence = 0.0;
+                    if (g_intentional_stop) {
+                        snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "TERMINATED");
+                    } else if (exit_code == 0) {
+                        snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "NORMAL_EXIT");
+                    } else {
+                        snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "CRASHED");
+                    }
+                    snprintf(g_local_ai.source_label, sizeof(g_local_ai.source_label), "WORKER_%s", g_local_ai.exit_reason);
+                    CloseHandle(g_ai_proc_handle);
+                    g_ai_proc_handle = NULL;
                 }
             }
         }
@@ -279,14 +316,34 @@ void* ai_sentinel_thread(void* arg) {
                 }
             }
         }
-#endif
-        if (g_telemetry.ai.last_frame_ts_ns > 0) {
-            uint64_t now = neurosurg_monotonic_ns();
-            if (now > g_telemetry.ai.last_frame_ts_ns) {
-                g_telemetry.ai.heartbeat_age_ms = (uint32_t)((now - g_telemetry.ai.last_frame_ts_ns) / 1000000ULL);
+        if (g_ai_pid > 0) {
+            int status = 0;
+            pid_t w = waitpid(g_ai_pid, &status, WNOHANG);
+            if (w == g_ai_pid) {
+                g_local_ai.worker_alive = false;
+                g_local_ai.worker_pid = 0;
+                g_local_ai.object_detected = false;
+                g_local_ai.confidence = 0.0;
+                if (g_intentional_stop) {
+                    snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "TERMINATED");
+                } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                    snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "NORMAL_EXIT");
+                } else {
+                    snprintf(g_local_ai.exit_reason, sizeof(g_local_ai.exit_reason), "CRASHED");
+                }
+                snprintf(g_local_ai.source_label, sizeof(g_local_ai.source_label), "WORKER_%s", g_local_ai.exit_reason);
+                g_ai_pid = -1;
             }
         }
-        usleep(20000); /* 50 Hz non-blocking pipe poll */
+#endif
+        if (g_local_ai.last_frame_ts_ns > 0) {
+            uint64_t now = neurosurg_monotonic_ns();
+            if (now > g_local_ai.last_frame_ts_ns) {
+                g_local_ai.heartbeat_age_ms = (uint32_t)((now - g_local_ai.last_frame_ts_ns) / 1000000ULL);
+            }
+        }
+        ai_mailbox_publish(&g_local_ai);
+        usleep(20000);
     }
 
     ai_kill_worker();

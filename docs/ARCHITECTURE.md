@@ -1,91 +1,39 @@
-# NeuroSurg-RT: Fault-Tolerant Surgical & Cobot Safety Engine on QNX SDP 8.0
+# NeuroSurg-RT 2.1: System Architecture
 
-## 1. Executive Summary
-**NeuroSurg-RT** is a safety-critical robotic actuation and supervisory system designed for microsurgical assistance and collaborative robotics (cobots). Built natively on **QNX SDP 8.0**, it demonstrates how a modern microkernel architecture enables the safe convergence of **Edge AI Computer Vision** and **Sub-Millisecond Deterministic Kinematics**.
+## 1. Overview
+**NeuroSurg-RT** is a modular robotic safety and control **research and engineering validation platform** with a QNX SDP 8.0 target design and a Windows host development/testing workflow.
 
-Unlike monolithic kernels (such as standard Linux or RT-PREEMPT) where driver faults, memory fragmentation, or runaway AI workloads can trigger priority inversion and kernel panics, **NeuroSurg-RT** guarantees:
-1. **Sub-15 Microsecond Jitter:** Strict 1,000 Hz (1 ms) kinematic control loop determinism under heavy multi-core load.
-2. **Zero-Downtime Crash Containment:** The Edge AI Vision process can experience complete segmentation faults, memory exhaustion, or infinite CPU loops without causing a single missed cycle in the actuator safety controller.
-3. **Hardware-Enforced Resource Partitioning:** Using QNX's Adaptive Partitioning Scheduler (APS), safety-critical loops maintain a guaranteed CPU budget regardless of system stress.
-
----
-
-## 2. System Architecture
-
-```
-                                  +-----------------------------------------------+
-                                  |            Cloud / Supervisory Layer          |
-                                  |     Google Gemini Multimodal Clinical Audit   |
-                                  +-----------------------▲-----------------------+
-                                                          │ HTTPS / REST (Asynchronous)
-══════════════════════════════════════════════════════════╪═══════════════════════════════════════════════════════════
-                                        QNX SDP 8.0 USER-SPACE PROCESSES
-                                                          │
-  +-------------------------------------+                 │                 +-------------------------------------+
-  |   NON-CRITICAL AI & SENSING         |                 │                 |      SAFETY-CRITICAL REAL-TIME      |
-  |   (Priority: 10, Sandboxed)         |                 │                 |      (Priority: 63, Hard RT)        |
-  |                                     |                 │                 |                                     |
-  |  • ai_sentinel                      |                 ▼                 |  • rt_controller                    |
-  |    - Computer Vision / Workspace    |         [QNX IPC Pulses]          |    - 1000 Hz Kinematic Loop         |
-  |      Intrusion Monitoring           | ──(Non-blocking Alerts)─────────► |    - Cycle-accurate Jitter Engine   |
-  |    - Boundary Violation Detection   |   (Pulse Code: _PULSE_CODE_MINAVAIL)  - Dynamic Impedance Damping     |
-  |                                     |                                   |                                     |
-  |  • chaos_injector                   |                                   |  • resmgr_actuator                  |
-  |    - Simulates SIGSEGV, CPU Hogs,   |                                   |    - Custom QNX Resource Manager    |
-  |      Memory Leaks, Buffer Overflows |                                   |    - Exposes /dev/safe_actuator     |
-  +-------------------------------------+                                   +------------------┬------------------+
-                                                                                               │
-                                                                                               ▼
-                                                                            +-------------------------------------+
-                                                                            |  Adaptive Partitioning Scheduler    |
-                                                                            |  (APS) & Watchdog Pulse Heartbeat   |
-                                                                            +------------------┬------------------+
-══════════════════════════════════════════════════════════════════════════════════════════════╪═══════════════════════
-                                           QNX 8.0 MICROKERNEL (procnto-smp)                   │
-                                                                                               ▼
-                                                                                   [Physical or QEMU Target]
-                                                                                   (Raspberry Pi 5 / x86_64)
-```
+- **Measured on Windows Host:** Periodic control loop timing (`WINDOWS_HOST_BEST_EFFORT`), lock-free seqlock snapshots, safety supervisor state transitions, IPC/HTTP security enforcement, and child-process crash/recovery.
+- **Simulated:** 7-DOF Software Plant Model (`SIMULATED` joint dynamics, noise, communication delay, E-STOP braking, and fault injection).
+- **QNX-Target-Ready (Unverified):** `#ifdef __QNX__` `SCHED_FIFO` + `clock_nanosleep(TIMER_ABSTIME)` scheduling, `/dev/safe_actuator` resource manager (`resmgr_attach`, `io_open`, `io_read`, `io_write`, `io_devctl`, `dispatch_unblock` + `pthread_join` shutdown), and POSIX `waitpid(WNOHANG)` worker supervision. Not compiled or executed on QNX SDP 8.0.
+- **Unavailable:** Physical surgical robotic arms and live endoscopic camera hardware.
 
 ---
 
-## 3. Core Software Modules
+## 2. Concurrency & Memory-Model Architecture
 
-### Module 1: Custom QNX Resource Manager (`/dev/safe_actuator`)
-* Uses QNX `resmgr_attach()` and dispatch loops.
-* Implements standard POSIX file operations:
-  * `read()`: Streams instantaneous kinematic telemetry (X/Y/Z position, velocity, joint torque, jitter, safety status).
-  * `write()`: Accepts safety parameters, virtual boundary boundaries, and control targets.
-* Manages synchronous and asynchronous QNX pulse channels for fault signaling.
+```
++-------------------+     lock-free SPSC/MPSC ring      +------------------------+
+| IPC / ResMgr /    | --------------------------------> | RT Control Thread      |
+| Chaos Producers   |     (zero mutexes in RT loop)     | (Owns Safety + HAL)    |
++-------------------+                                   +-----------+------------+
+                                                                    |
++-------------------+     C11 seqlock ai_mailbox_t                  | C11 seqlock
+| AI Worker Process | ----------------------------------------------+ telemetry_snapshot
+| (ai_vision_worker)|     (waitpid/GetExitCodeProcess)              v
++-------------------+                                   +------------------------+
+                                                        | IPC / HTTP / ResMgr    |
+                                                        | Snapshot Readers       |
+                                                        +------------------------+
+```
 
-### Module 2: Hard Real-Time Actuator Controller (`rt_controller.c`)
-* High-priority real-time process (Priority 63).
-* Driven by a POSIX periodic timer (`timer_create`) using `SIGEV_PULSE` at 1 kHz (1,000 µs interval).
-* Computes dynamic impedance control:
-  * **Normal State:** Smooth trajectory following.
-  * **Proximity Warning:** Virtual repulsion force field.
-  * **Safety Lock / Damped State:** Instant mechanical damping upon obstacle collision or loss of vision heartbeat.
-* Cycle-accurate jitter measurement via `ClockCycles()` to generate empirical latency statistics (Min, Max, Avg, Standard Deviation).
+1. **Zero Mutexes in Control Cycle:** `rt_loop_thread` drains `g_cmd_ring` as a single consumer using `atomic_load_explicit(..., memory_order_acquire)` and `atomic_store_explicit(..., memory_order_release)`.
+2. **C11 Seqlock Snapshots:** `state_table.c` implements per-slot seqlocks (`atomic_uint seq`) and a global `telemetry_snapshot_publish()` / `telemetry_snapshot_read()` seqlock so readers never observe torn telemetry.
+3. **Independent Safety Supervisor:** `safety_supervisor.c` defaults to `CRTK_STATE_DISABLED` / `SAFETY_STATE_SAFE_IDLE` (`motion_authorized = false`). Controlled recovery requires fault acknowledgement, physical E-STOP reset confirmation, fresh sensors, healthy HAL comm, and cleared physical invariants, and never auto-authorizes motion.
 
-### Module 3: Edge AI Vision Sentinel (`ai_sentinel.c`)
-* Runs in user-space at unprivileged priority (Priority 10).
-* Processes incoming visual frames (tracking surgical tools, patient tissue margins, or surgeon's hands).
-* Transmits non-blocking QNX pulses (`MsgSendPulse`) to notify the actuator controller of zone violations without blocking either thread.
+---
 
-### Module 4: Chaos Fault-Injection Suite (`chaos_injector.c`)
-* Evaluates system robustness by subjecting the AI process to:
-  1. Instant crash (`raise(SIGSEGV)` or illegal memory access).
-  2. CPU starvation (runaway `while(1)` threads consuming 100% of an assigned core).
-  3. Memory leaks (unbounded allocations testing OOM handling).
-* Proves that the microkernel completely insulates `/dev/safe_actuator` and the 1 kHz control loop from degradation.
-
-### Module 5: Supervisory AI & Audit Trail Agent (`gemini_auditor.py`)
-* Asynchronously consumes telemetry snapshots and safety triggers.
-* Integrates with the Google Gemini REST API to produce clinical safety audits, incident post-mortems, and regulatory compliance logs.
-
-### Module 6: Interactive Telemetry & 3D Kinematics Dashboard
-* Modern browser-based control cockpit featuring:
-  * Real-time 3D visualization of the surgical manipulator.
-  * Real-time 1,000 Hz latency oscillogram and jitter histogram.
-  * Interactive Chaos Buttons ("Crash Vision AI", "Trigger 100% CPU Load", "Violate Safety Boundary").
-  * QNX vs. Linux comparative benchmark metrics.
+## 3. Security Model
+- **Loopback-Only Binding:** Both TCP IPC (`127.0.0.1:9876`) and HTTP monitor (`127.0.0.1:8080`) bind strictly to loopback.
+- **Configured Secret:** Privileged control requires `NEUROSURG_CONTROL_TOKEN` (>= 16 chars). No hardcoded default production token exists; if unset, privileged control is disabled (`503`).
+- **Framing & Bounds:** Newline-framed TCP parser handles partial reads/writes, 512-byte line limits (`413`), sliding-window rate limits (`429`), replay sequence checks (`409`), and `IPC_MAX_CLIENTS = 16` (`503`).

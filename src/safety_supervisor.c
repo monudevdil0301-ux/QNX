@@ -1,7 +1,8 @@
 /**
  * @file safety_supervisor.c
  * @brief Independent Safety Supervisor implementation.
- * Runs deterministically without depending on AI perception for core physical limits.
+ * Verifies active fault clearance, sensor freshness, comm health, and E-STOP reset
+ * confirmation before permitting controlled recovery to SAFE_IDLE.
  */
 
 #include <stdio.h>
@@ -9,17 +10,11 @@
 #include <math.h>
 #include "safety_supervisor.h"
 
-/* Physical Joint Position Limits: J1..J2 (rad), J3 (mm), J4..J7 (rad) */
 static const double JOINT_POS_MIN[ROBOT_NUM_JOINTS] = { -3.1416,  0.10,   20.0, -3.1416, -1.5708, -1.5708, 0.0 };
 static const double JOINT_POS_MAX[ROBOT_NUM_JOINTS] = {  3.1416,  3.0416, 260.0,  3.1416,  1.5708,  1.5708, 1.0 };
-
-/* Joint Velocity Limits (rad/s or mm/s for J3) */
 static const double JOINT_VEL_MAX[ROBOT_NUM_JOINTS] = { 2.5, 2.5, 180.0, 6.0, 6.0, 6.0, 4.0 };
-
-/* Joint Torque / Force Limits (N*m or N for J3) */
 static const double JOINT_TORQUE_MAX[ROBOT_NUM_JOINTS] = { 3.0, 3.0, 15.0, 1.5, 1.5, 1.0, 0.8 };
 
-/* Surgical Cavity Workspace Bounds (mm) */
 #define WS_MIN_X -85.0
 #define WS_MAX_X  85.0
 #define WS_MIN_Y -85.0
@@ -27,14 +22,13 @@ static const double JOINT_TORQUE_MAX[ROBOT_NUM_JOINTS] = { 3.0, 3.0, 15.0, 1.5, 
 #define WS_MIN_Z  30.0
 #define WS_MAX_Z 210.0
 
-/* Stale Telemetry & Watchdog Thresholds (ns) */
-#define STALE_SENSOR_NS   250000000ULL /* 250 ms */
+#define STALE_SENSOR_NS     250000000ULL /* 250 ms */
 #define WATCHDOG_TIMEOUT_NS 500000000ULL /* 500 ms */
 
 void safety_supervisor_init(safety_supervisor_t *sup) {
     memset(sup, 0, sizeof(safety_supervisor_t));
     sup->state = SAFETY_STATE_SAFE_IDLE;
-    sup->motion_authorized = false; /* Non-actuating research mode by default */
+    sup->motion_authorized = false;
     uint64_t now = neurosurg_monotonic_ns();
     sup->last_sensor_ts_ns = now;
     sup->last_watchdog_kick_ns = now;
@@ -68,6 +62,7 @@ void safety_latch_fault(safety_supervisor_t *sup, uint32_t fault_bit, const char
 
 void safety_trigger_estop(safety_supervisor_t *sup, const char *reason) {
     sup->estop_engaged = true;
+    sup->estop_reset_confirmed = false;
     sup->state = SAFETY_STATE_ESTOP;
     safety_latch_fault(sup, FAULT_ESTOP_TRIGGERED, reason ? reason : "Emergency stop engaged");
 }
@@ -78,28 +73,139 @@ bool safety_acknowledge_fault(safety_supervisor_t *sup, const char *operator_id)
     }
     sup->fault_acknowledged = true;
     snprintf(sup->fault_reason, sizeof(sup->fault_reason),
-             "Fault acknowledged by %s; ready for controlled recovery",
+             "Fault acknowledged by %s",
              (operator_id && operator_id[0]) ? operator_id : "operator");
     return true;
 }
 
-bool safety_controlled_recovery(safety_supervisor_t *sup, char *err_buf, size_t err_len) {
+bool safety_confirm_estop_reset(safety_supervisor_t *sup, const char *operator_id) {
+    if (!sup->estop_engaged) {
+        sup->estop_reset_confirmed = true;
+        return true;
+    }
+    sup->estop_reset_confirmed = true;
+    snprintf(sup->fault_reason, sizeof(sup->fault_reason),
+             "Physical E-STOP reset confirmed by %s",
+             (operator_id && operator_id[0]) ? operator_id : "operator");
+    return true;
+}
+
+static bool check_physical_invariants(
+    const joint_state_t *joints,
+    const cartesian_pose_t *pose,
+    double rcm_err_mm,
+    double max_rcm_err_mm,
+    uint32_t *fault_bit_out,
+    char *reason_out,
+    size_t reason_len
+) {
+    if (!joints || !pose ||
+        isnan(pose->x) || isnan(pose->y) || isnan(pose->z) ||
+        isinf(pose->x) || isinf(pose->y) || isinf(pose->z) ||
+        isnan(rcm_err_mm) || isinf(rcm_err_mm)) {
+        *fault_bit_out = FAULT_INVALID_SENSOR;
+        snprintf(reason_out, reason_len, "Invalid sensor telemetry (NaN/Inf)");
+        return false;
+    }
+
+    for (int i = 0; i < ROBOT_NUM_JOINTS; i++) {
+        if (isnan(joints->q[i]) || isinf(joints->q[i]) ||
+            isnan(joints->qd[i]) || isinf(joints->qd[i]) ||
+            isnan(joints->tau[i]) || isinf(joints->tau[i])) {
+            *fault_bit_out = FAULT_INVALID_SENSOR;
+            snprintf(reason_out, reason_len, "Non-finite joint sensor reading (NaN/Inf)");
+            return false;
+        }
+        if (joints->q[i] < JOINT_POS_MIN[i] || joints->q[i] > JOINT_POS_MAX[i]) {
+            *fault_bit_out = FAULT_JOINT_POS_LIMIT;
+            snprintf(reason_out, reason_len, "Joint J%d position %.3f outside [%.2f, %.2f]",
+                     i + 1, joints->q[i], JOINT_POS_MIN[i], JOINT_POS_MAX[i]);
+            return false;
+        }
+        if (fabs(joints->qd[i]) > JOINT_VEL_MAX[i]) {
+            *fault_bit_out = FAULT_JOINT_VEL_LIMIT;
+            snprintf(reason_out, reason_len, "Joint J%d velocity %.2f exceeds limit %.2f",
+                     i + 1, joints->qd[i], JOINT_VEL_MAX[i]);
+            return false;
+        }
+        if (fabs(joints->tau[i]) > JOINT_TORQUE_MAX[i]) {
+            *fault_bit_out = FAULT_TORQUE_LIMIT;
+            snprintf(reason_out, reason_len, "Joint J%d torque %.2f exceeds limit %.2f",
+                     i + 1, joints->tau[i], JOINT_TORQUE_MAX[i]);
+            return false;
+        }
+    }
+
+    if (pose->x < WS_MIN_X || pose->x > WS_MAX_X ||
+        pose->y < WS_MIN_Y || pose->y > WS_MAX_Y ||
+        pose->z < WS_MIN_Z || pose->z > WS_MAX_Z) {
+        *fault_bit_out = FAULT_WORKSPACE_BOUNDARY;
+        snprintf(reason_out, reason_len, "End-effector exceeded surgical cavity workspace");
+        return false;
+    }
+    if (rcm_err_mm > max_rcm_err_mm) {
+        *fault_bit_out = FAULT_RCM_DEVIATION;
+        snprintf(reason_out, reason_len, "RCM lateral deviation %.2f mm exceeded %.2f mm", rcm_err_mm, max_rcm_err_mm);
+        return false;
+    }
+    return true;
+}
+
+bool safety_controlled_recovery(
+    safety_supervisor_t *sup,
+    const joint_state_t *joints,
+    const cartesian_pose_t *pose,
+    double rcm_err_mm,
+    double max_rcm_err_mm,
+    uint64_t sensor_ts_ns,
+    bool hal_healthy,
+    uint64_t now_ns,
+    char *err_buf,
+    size_t err_len
+) {
+    /* 1. Explicit fault acknowledgement required */
     if (sup->fault_latched && !sup->fault_acknowledged) {
         if (err_buf) snprintf(err_buf, err_len, "Recovery denied: fault must be explicitly acknowledged first");
         return false;
     }
-    /* Clear latched faults only if active physical faults are not currently violated */
+
+    /* 2. Physical E-STOP reset confirmation required */
+    if (sup->estop_engaged && !sup->estop_reset_confirmed) {
+        if (err_buf) snprintf(err_buf, err_len, "Recovery denied: physical E-STOP reset confirmation required");
+        return false;
+    }
+
+    /* 3. Verify communication health & sensor freshness */
+    if (!hal_healthy) {
+        if (err_buf) snprintf(err_buf, err_len, "Recovery denied: HAL communication unhealthy");
+        return false;
+    }
+    if (sensor_ts_ns == 0 || (now_ns > sensor_ts_ns && (now_ns - sensor_ts_ns) > STALE_SENSOR_NS)) {
+        if (err_buf) snprintf(err_buf, err_len, "Recovery denied: sensor telemetry is stale");
+        return false;
+    }
+
+    /* 4. Verify active physical fault conditions are cleared */
+    uint32_t fbit = FAULT_NONE;
+    char freason[160] = {0};
+    if (!check_physical_invariants(joints, pose, rcm_err_mm, max_rcm_err_mm, &fbit, freason, sizeof(freason))) {
+        if (err_buf) snprintf(err_buf, err_len, "Recovery denied (active fault persists): %s", freason);
+        return false;
+    }
+
+    /* 5. Clear latched faults into SAFE_IDLE; NEVER restore motion authorization automatically */
     sup->estop_engaged = false;
+    sup->estop_reset_confirmed = false;
     sup->fault_latched = false;
     sup->fault_acknowledged = false;
     sup->active_fault_mask = FAULT_NONE;
     sup->latched_fault_mask = FAULT_NONE;
-    sup->motion_authorized = false; /* Always recover into SAFE_IDLE (non-actuating) */
+    sup->motion_authorized = false;
     sup->state = SAFETY_STATE_SAFE_IDLE;
     sup->recovery_count++;
-    sup->last_watchdog_kick_ns = neurosurg_monotonic_ns();
-    sup->last_sensor_ts_ns = sup->last_watchdog_kick_ns;
-    snprintf(sup->fault_reason, sizeof(sup->fault_reason), "Controlled recovery to SAFE_IDLE complete");
+    sup->last_watchdog_kick_ns = now_ns;
+    sup->last_sensor_ts_ns = sensor_ts_ns;
+    snprintf(sup->fault_reason, sizeof(sup->fault_reason), "Controlled recovery to SAFE_IDLE complete (motion remains un-authorized)");
     return true;
 }
 
@@ -167,60 +273,13 @@ bool safety_supervisor_step(
         return false;
     }
 
-    /* 1. Sensor & Pose Finite Value Checks */
-    if (!joints || !pose ||
-        isnan(pose->x) || isnan(pose->y) || isnan(pose->z) ||
-        isinf(pose->x) || isinf(pose->y) || isinf(pose->z) ||
-        isnan(rcm_err_mm) || isinf(rcm_err_mm)) {
-        safety_latch_fault(sup, FAULT_INVALID_SENSOR, "Invalid sensor telemetry (NaN/Inf)");
+    uint32_t fbit = FAULT_NONE;
+    char freason[160] = {0};
+    if (!check_physical_invariants(joints, pose, rcm_err_mm, max_rcm_err_mm, &fbit, freason, sizeof(freason))) {
+        safety_latch_fault(sup, fbit, freason);
         return false;
     }
 
-    for (int i = 0; i < ROBOT_NUM_JOINTS; i++) {
-        if (isnan(joints->q[i]) || isinf(joints->q[i]) ||
-            isnan(joints->qd[i]) || isinf(joints->qd[i]) ||
-            isnan(joints->tau[i]) || isinf(joints->tau[i])) {
-            safety_latch_fault(sup, FAULT_INVALID_SENSOR, "Non-finite joint sensor reading (NaN/Inf)");
-            return false;
-        }
-        if (joints->q[i] < JOINT_POS_MIN[i] || joints->q[i] > JOINT_POS_MAX[i]) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "Joint J%d position %.3f outside [%.2f, %.2f]",
-                     i + 1, joints->q[i], JOINT_POS_MIN[i], JOINT_POS_MAX[i]);
-            safety_latch_fault(sup, FAULT_JOINT_POS_LIMIT, msg);
-            return false;
-        }
-        if (fabs(joints->qd[i]) > JOINT_VEL_MAX[i]) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "Joint J%d velocity %.2f exceeds limit %.2f",
-                     i + 1, joints->qd[i], JOINT_VEL_MAX[i]);
-            safety_latch_fault(sup, FAULT_JOINT_VEL_LIMIT, msg);
-            return false;
-        }
-        if (fabs(joints->tau[i]) > JOINT_TORQUE_MAX[i]) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "Joint J%d torque %.2f exceeds limit %.2f",
-                     i + 1, joints->tau[i], JOINT_TORQUE_MAX[i]);
-            safety_latch_fault(sup, FAULT_TORQUE_LIMIT, msg);
-            return false;
-        }
-    }
-
-    /* 2. Workspace Boundary & RCM Trocar Constraint */
-    if (pose->x < WS_MIN_X || pose->x > WS_MAX_X ||
-        pose->y < WS_MIN_Y || pose->y > WS_MAX_Y ||
-        pose->z < WS_MIN_Z || pose->z > WS_MAX_Z) {
-        safety_latch_fault(sup, FAULT_WORKSPACE_BOUNDARY, "End-effector exceeded surgical cavity workspace");
-        return false;
-    }
-    if (rcm_err_mm > max_rcm_err_mm) {
-        char msg[160];
-        snprintf(msg, sizeof(msg), "RCM lateral deviation %.2f mm exceeded %.2f mm", rcm_err_mm, max_rcm_err_mm);
-        safety_latch_fault(sup, FAULT_RCM_DEVIATION, msg);
-        return false;
-    }
-
-    /* 3. Stale Telemetry & Watchdog Monitoring (only enforced when motion is authorized) */
     if (sensor_ts_ns > 0) {
         sup->last_sensor_ts_ns = sensor_ts_ns;
     }
@@ -239,7 +298,6 @@ bool safety_supervisor_step(
         }
     }
 
-    /* 4. Advisory AI Perception Hazard Check (AI failure never disables core safety above) */
     if (ai_state && sup->motion_authorized) {
         if (ai_state->restricted_zone_intrusion && ai_state->confidence >= 0.5) {
             char msg[160];

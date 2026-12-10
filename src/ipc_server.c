@@ -1,13 +1,11 @@
 /**
  * @file ipc_server.c
  * @brief Hardened TCP IPC Server on 127.0.0.1:9876.
- * Features:
- *  - Loopback-only binding (127.0.0.1)
- *  - Token authentication separating read-only monitoring vs privileged control
- *  - Message-size limits (512 bytes) and safe parsing
- *  - Sliding-window rate limiting
- *  - Monotonic sequence replay protection (optional seq=<n>)
- *  - Append-only security & safety audit log
+ * - No hardcoded default tokens; requires NEUROSURG_CONTROL_TOKEN (>=16 chars)
+ * - Proper TCP newline framing & partial read/write handling (send_all)
+ * - Bounded concurrent client connections (IPC_MAX_CLIENTS = 16) + SO_RCVTIMEO
+ * - Reads telemetry strictly via C11 seqlock telemetry_snapshot_read()
+ * - Dispatches control commands strictly via lock-free RT command queue
  */
 
 #include <stdio.h>
@@ -16,15 +14,13 @@
 #include <stdbool.h>
 #include <ctype.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <unistd.h>
 #include "common.h"
-#include "rcm_kinematics.h"
-#include "safety_filters.h"
-#include "safety_supervisor.h"
-#include "state_table.h"
 #include "hal_robot.h"
 #include "ipc_server.h"
+#include "safety_supervisor.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -37,15 +33,10 @@ typedef int socklen_t;
 #define closesocket close
 #endif
 
-extern system_telemetry_t g_telemetry;
-extern qnx_state_table_t g_state_table;
-extern safety_filter_state_t g_safety_filter;
-extern safety_supervisor_t g_safety_supervisor;
-extern trocar_rcm_t g_trocar;
-
-void trigger_chaos_segfault(void);
-void trigger_chaos_cpu_storm(void);
-void stop_chaos_cpu_storm(void);
+void trigger_chaos_terminate_ai_worker(void);
+bool trigger_chaos_spontaneous_ai_crash(void);
+bool trigger_chaos_cpu_stress(double duration_sec);
+void stop_chaos_cpu_stress(void);
 bool trigger_chaos_recover(void);
 void trigger_chaos_invalid_telemetry(void);
 void trigger_chaos_stale_sensor(void);
@@ -57,15 +48,16 @@ bool ai_set_test_frame(const char *frame_key);
 bool set_cartesian_target(double x, double y, double z);
 void set_gripper_target(double grip_rad);
 void set_surgical_mode(int mode);
-bool rt_set_frequency_hz(uint32_t hz);
-uint32_t rt_get_queue_overflow_count(void);
+bool rt_submit_command_int(int cmd_type, int int_val, const char *str_val);
 
 static volatile bool g_ipc_running = false;
 static pthread_t g_ipc_thread;
 static int g_server_fd = -1;
-static char g_control_token[64] = IPC_DEFAULT_TOKEN;
+static atomic_int g_active_clients = 0;
 
-/* Audit Log Ring Buffer */
+static char g_control_token[128] = {0};
+static bool g_control_enabled = false;
+
 #define AUDIT_LOG_CAP 64
 typedef struct {
     uint64_t ts_ns;
@@ -130,7 +122,7 @@ size_t get_audit_log_json(char *out_buf, size_t out_len) {
 
 static bool constant_time_eq(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);
-    if (la != lb) return false;
+    if (la != lb || la == 0) return false;
     volatile unsigned char diff = 0;
     for (size_t i = 0; i < la; i++) diff |= (unsigned char)(a[i] ^ b[i]);
     return diff == 0;
@@ -140,386 +132,440 @@ static inline double json_safe_d(double v) {
     return isfinite(v) ? v : 0.0;
 }
 
-static void send_json(int fd, const char *json) {
-    send(fd, json, (int)strlen(json), 0);
+/* Partial-write safe sender */
+static bool send_all(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(fd, buf + sent, (int)(len - sent), 0);
+        if (n <= 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
 }
 
-static void handle_client(int client_fd) {
-    char rx_buf[IPC_MAX_MSG_LEN + 2];
+static void send_json(int fd, const char *json) {
+    send_all(fd, json, strlen(json));
+}
+
+typedef struct {
+    bool     is_authenticated;
+    uint64_t last_seq;
+    uint64_t window_start_ns;
+    int      window_cmds;
+} client_session_t;
+
+static void process_command_line(int client_fd, client_session_t *sess, const char *rx_buf) {
     char tx_buf[4096];
-    bool is_authenticated = false;
-    uint64_t last_seq = 0;
-    uint64_t window_start_ns = neurosurg_monotonic_ns();
-    int window_cmds = 0;
 
-    while (g_ipc_running) {
-        int bytes = recv(client_fd, rx_buf, IPC_MAX_MSG_LEN + 1, 0);
-        if (bytes <= 0) break;
+    uint64_t now_ns = neurosurg_monotonic_ns();
+    if (now_ns - sess->window_start_ns > 1000000000ULL) {
+        sess->window_start_ns = now_ns;
+        sess->window_cmds = 0;
+    }
+    if (++sess->window_cmds > 120) {
+        audit_log_event("SECURITY", "ipc_client", "Rate limit exceeded (>120 cmd/s)");
+        send_json(client_fd, "{\"status\":\"error\",\"code\":429,\"msg\":\"Rate limit exceeded\"}\n");
+        return;
+    }
 
-        if (bytes > IPC_MAX_MSG_LEN) {
-            audit_log_event("SECURITY", "ipc_client", "Rejected oversized message (>512B)");
-            send_json(client_fd, "{\"status\":\"error\",\"code\":413,\"msg\":\"Message exceeds 512B limit\"}\n");
+    if (strncmp(rx_buf, "AUTH ", 5) == 0) {
+        if (!g_control_enabled) {
+            send_json(client_fd, "{\"status\":\"error\",\"code\":503,\"msg\":\"Control disabled: NEUROSURG_CONTROL_TOKEN not configured\"}\n");
+            return;
+        }
+        if (constant_time_eq(rx_buf + 5, g_control_token)) {
+            sess->is_authenticated = true;
+            audit_log_event("AUTH", "ipc_client", "Control session authenticated");
+            send_json(client_fd, "{\"status\":\"ok\",\"role\":\"CONTROL\"}\n");
+        } else {
+            audit_log_event("SECURITY", "ipc_client", "Invalid AUTH token attempt");
+            send_json(client_fd, "{\"status\":\"error\",\"code\":401,\"msg\":\"Invalid control token\"}\n");
+        }
+        return;
+    }
+
+    bool line_authed = sess->is_authenticated;
+    const char *tok_ptr = strstr(rx_buf, "token=");
+    if (tok_ptr && g_control_enabled) {
+        char tok_val[128] = {0};
+        if (sscanf(tok_ptr, "token=%127s", tok_val) == 1 && constant_time_eq(tok_val, g_control_token)) {
+            line_authed = true;
+        }
+    }
+
+    const char *seq_ptr = strstr(rx_buf, "seq=");
+    if (seq_ptr) {
+        unsigned long long seq_val = 0;
+        if (sscanf(seq_ptr, "seq=%llu", &seq_val) == 1) {
+            if (seq_val <= sess->last_seq) {
+                audit_log_event("SECURITY", "ipc_client", "Replay sequence rejected");
+                send_json(client_fd, "{\"status\":\"error\",\"code\":409,\"msg\":\"Stale/replayed sequence number\"}\n");
+                return;
+            }
+            sess->last_seq = seq_val;
+        }
+    }
+
+    /* READ-ONLY MONITORING ENDPOINTS */
+    if (strcmp(rx_buf, "get_full_telemetry") == 0) {
+        system_telemetry_t snap;
+        if (!telemetry_snapshot_read(&snap)) {
+            send_json(client_fd, "{\"status\":\"error\",\"code\":503,\"msg\":\"Telemetry snapshot unavailable\"}\n");
+            return;
+        }
+        snprintf(tx_buf, sizeof(tx_buf),
+            "{"
+            "\"status\":\"ok\","
+            "\"crtk_state\":%d,"
+            "\"safety_state\":\"%s\","
+            "\"fault_latched\":%s,"
+            "\"fault_acknowledged\":%s,"
+            "\"estop\":%s,"
+            "\"estop_reset_confirmed\":%s,"
+            "\"motion_authorized\":%s,"
+            "\"fault_mask\":%u,"
+            "\"fault_reason\":\"%s\","
+            "\"is_homed\":%s,"
+            "\"hw\":{"
+              "\"type\":%d,\"name\":\"%s\",\"iface\":\"%s\",\"availability\":\"%s\","
+              "\"connected\":%s,\"comm_healthy\":%s,\"rtt_us\":%.1f,\"bus_voltage\":%.1f,"
+              "\"packets_sent\":%u,\"packets_received\":%u,\"timeouts\":%u,\"reconnects\":%u,"
+              "\"noise_std\":%.5f,"
+              "\"temps\":[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]"
+            "},"
+            "\"pos\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},"
+            "\"velocity\":%.2f,\"force\":%.2f,\"rcm_err\":%.3f,"
+            "\"jitter_us\":%.2f,\"max_jitter_us\":%.2f,\"exec_time_us\":%.2f,\"max_exec_us\":%.2f,"
+            "\"freq_hz\":%u,\"timing_mode\":\"%s\","
+            "\"total_cycles\":%llu,\"missed_deadlines\":%u,\"queue_dropped\":%u,"
+            "\"stress_active\":%s,\"stress_pid\":%d,"
+            "\"ai\":{"
+              "\"alive\":%s,\"pid\":%d,\"heartbeat_age_ms\":%u,\"frames\":%u,"
+              "\"detected\":%s,\"x_mm\":%.2f,\"y_mm\":%.2f,\"confidence\":%.3f,"
+              "\"confidence_is_heuristic\":%s,\"model_name\":\"%s\","
+              "\"intrusion\":%s,\"dist_mm\":%.2f,\"exit_reason\":\"%s\",\"source\":\"%s\",\"event\":\"%s\""
+            "},"
+            "\"joints\":[%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f],"
+            "\"torques\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
+            "\"recovery_count\":%u,"
+            "\"event\":\"%s\""
+            "}\n",
+            snap.crtk_state,
+            safety_state_name((safety_state_t)snap.safety_state),
+            snap.fault_latched ? "true" : "false",
+            snap.fault_acknowledged ? "true" : "false",
+            snap.estop_engaged ? "true" : "false",
+            snap.estop_reset_confirmed ? "true" : "false",
+            snap.motion_authorized ? "true" : "false",
+            snap.latched_fault_mask,
+            snap.fault_reason,
+            snap.is_homed ? "true" : "false",
+            snap.hw_type, snap.hw_name, snap.hw_iface, snap.hw_availability,
+            snap.hw_connected ? "true" : "false",
+            snap.hw_comm_healthy ? "true" : "false",
+            json_safe_d(snap.hw_rtt_us), json_safe_d(snap.hw_bus_voltage),
+            snap.hw_packets_sent, snap.hw_packets_received, snap.hw_comm_timeouts, snap.hw_reconnects,
+            json_safe_d(snap.hw_noise_std),
+            snap.hw_temps[0], snap.hw_temps[1], snap.hw_temps[2],
+            snap.hw_temps[3], snap.hw_temps[4], snap.hw_temps[5], snap.hw_temps[6],
+            json_safe_d(snap.cartesian.x), json_safe_d(snap.cartesian.y), json_safe_d(snap.cartesian.z),
+            json_safe_d(snap.cartesian.velocity), json_safe_d(snap.cartesian.force_mag), json_safe_d(snap.rcm_err_mm),
+            json_safe_d(snap.jitter.jitter_us),
+            (snap.jitter.max_interval_us > 0) ? json_safe_d(fabs(snap.jitter.max_interval_us - snap.jitter.expected_interval_us)) : 0.0,
+            json_safe_d(snap.jitter.exec_time_us), json_safe_d(snap.jitter.max_exec_time_us),
+            snap.jitter.target_freq_hz, snap.jitter.timing_mode,
+            (unsigned long long)snap.jitter.total_cycles,
+            snap.jitter.missed_deadlines,
+            snap.queue_dropped,
+            snap.stress_active ? "true" : "false",
+            snap.stress_pid,
+            snap.ai.worker_alive ? "true" : "false",
+            snap.ai.worker_pid,
+            snap.ai.heartbeat_age_ms,
+            snap.ai.frames_processed,
+            snap.ai.object_detected ? "true" : "false",
+            json_safe_d(snap.ai.detected_x_mm), json_safe_d(snap.ai.detected_y_mm),
+            json_safe_d(snap.ai.confidence),
+            snap.ai.confidence_is_heuristic ? "true" : "false",
+            snap.ai.model_name,
+            snap.ai.restricted_zone_intrusion ? "true" : "false",
+            json_safe_d(snap.ai.obstacle_distance_mm),
+            snap.ai.exit_reason,
+            snap.ai.source_label,
+            snap.ai.last_hazard_event,
+            json_safe_d(snap.joints.q[0]), json_safe_d(snap.joints.q[1]), json_safe_d(snap.joints.q[2]),
+            json_safe_d(snap.joints.q[3]), json_safe_d(snap.joints.q[4]), json_safe_d(snap.joints.q[5]), json_safe_d(snap.joints.q[6]),
+            json_safe_d(snap.joints.tau[0]), json_safe_d(snap.joints.tau[1]), json_safe_d(snap.joints.tau[2]),
+            json_safe_d(snap.joints.tau[3]), json_safe_d(snap.joints.tau[4]), json_safe_d(snap.joints.tau[5]), json_safe_d(snap.joints.tau[6]),
+            snap.recovery_count,
+            snap.last_event_msg
+        );
+        send_json(client_fd, tx_buf);
+        return;
+    }
+    else if (strcmp(rx_buf, "get_measured_cp") == 0) {
+        system_telemetry_t snap;
+        if (!telemetry_snapshot_read(&snap)) { send_json(client_fd, "{\"status\":\"error\"}\n"); return; }
+        snprintf(tx_buf, sizeof(tx_buf),
+                 "{\"status\":\"ok\",\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"vel\":%.2f,\"force\":%.2f,\"rcm_err\":%.3f}\n",
+                 json_safe_d(snap.cartesian.x), json_safe_d(snap.cartesian.y), json_safe_d(snap.cartesian.z),
+                 json_safe_d(snap.cartesian.velocity), json_safe_d(snap.cartesian.force_mag), json_safe_d(snap.rcm_err_mm));
+        send_json(client_fd, tx_buf);
+        return;
+    }
+    else if (strcmp(rx_buf, "get_measured_js") == 0) {
+        system_telemetry_t snap;
+        if (!telemetry_snapshot_read(&snap)) { send_json(client_fd, "{\"status\":\"error\"}\n"); return; }
+        snprintf(tx_buf, sizeof(tx_buf),
+                 "{\"status\":\"ok\",\"q\":[%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f],\"tau\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}\n",
+                 json_safe_d(snap.joints.q[0]), json_safe_d(snap.joints.q[1]), json_safe_d(snap.joints.q[2]),
+                 json_safe_d(snap.joints.q[3]), json_safe_d(snap.joints.q[4]), json_safe_d(snap.joints.q[5]), json_safe_d(snap.joints.q[6]),
+                 json_safe_d(snap.joints.tau[0]), json_safe_d(snap.joints.tau[1]), json_safe_d(snap.joints.tau[2]),
+                 json_safe_d(snap.joints.tau[3]), json_safe_d(snap.joints.tau[4]), json_safe_d(snap.joints.tau[5]), json_safe_d(snap.joints.tau[6]));
+        send_json(client_fd, tx_buf);
+        return;
+    }
+    else if (strcmp(rx_buf, "get_audit_log") == 0) {
+        get_audit_log_json(tx_buf, sizeof(tx_buf));
+        send_json(client_fd, tx_buf);
+        return;
+    }
+    else if (strcmp(rx_buf, "discover_hardware") == 0) {
+        hal_discover_hardware(tx_buf, sizeof(tx_buf));
+        strncat(tx_buf, "\n", sizeof(tx_buf) - strlen(tx_buf) - 1);
+        send_json(client_fd, tx_buf);
+        return;
+    }
+
+    /* PRIVILEGED CONTROL COMMANDS */
+    if (!g_control_enabled) {
+        send_json(client_fd, "{\"status\":\"error\",\"code\":503,\"msg\":\"Control disabled: NEUROSURG_CONTROL_TOKEN not configured\"}\n");
+        return;
+    }
+    if (!line_authed) {
+        audit_log_event("SECURITY", "ipc_client", rx_buf);
+        send_json(client_fd, "{\"status\":\"error\",\"code\":403,\"msg\":\"Authorization required for control command\"}\n");
+        return;
+    }
+
+    if (strncmp(rx_buf, "authorize_motion", 16) == 0) {
+        int val = 0;
+        if (sscanf(rx_buf, "authorize_motion val=%d", &val) == 1) {
+            rt_submit_command_int(5 /* CMD_AUTHORIZE_MOTION */, val != 0 ? 1 : 0, NULL);
+            audit_log_event("CONTROL", "operator", val ? "Motion authorize requested" : "Motion revoke requested");
+            send_json(client_fd, "{\"status\":\"ok\",\"queued\":true}\n");
+        } else {
+            send_json(client_fd, "{\"status\":\"error\",\"msg\":\"Invalid authorize_motion syntax\"}\n");
+        }
+    }
+    else if (strcmp(rx_buf, "estop") == 0) {
+        rt_submit_command_int(6 /* CMD_ESTOP */, 0, "Operator E-STOP");
+        audit_log_event("SAFETY", "operator", "Emergency Stop engaged");
+        send_json(client_fd, "{\"status\":\"ok\",\"estop\":true}\n");
+    }
+    else if (strcmp(rx_buf, "ack_fault") == 0) {
+        rt_submit_command_int(7 /* CMD_ACK_FAULT */, 0, "operator");
+        audit_log_event("SAFETY", "operator", "Fault acknowledged");
+        send_json(client_fd, "{\"status\":\"ok\",\"acknowledged\":true}\n");
+    }
+    else if (strcmp(rx_buf, "confirm_estop_reset") == 0) {
+        rt_submit_command_int(9 /* CMD_CONFIRM_ESTOP_RESET */, 0, "operator");
+        audit_log_event("SAFETY", "operator", "Physical E-STOP reset confirmed");
+        send_json(client_fd, "{\"status\":\"ok\",\"estop_reset_confirmed\":true}\n");
+    }
+    else if (strcmp(rx_buf, "recover_safety") == 0) {
+        rt_submit_command_int(8 /* CMD_RECOVER */, 0, NULL);
+        audit_log_event("SAFETY", "operator", "Controlled recovery requested");
+        send_json(client_fd, "{\"status\":\"ok\",\"queued\":true}\n");
+    }
+    else if (strncmp(rx_buf, "servo_cp", 8) == 0) {
+        double x = 0, y = 0, z = 0, grip = -1.0;
+        int n = sscanf(rx_buf, "servo_cp x=%lf y=%lf z=%lf grip=%lf", &x, &y, &z, &grip);
+        if (n >= 3) {
+            bool ok = set_cartesian_target(x, y, z);
+            if (ok && n == 4 && grip >= 0.0) set_gripper_target(grip * (3.141592653589793 / 180.0));
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"%s\",\"target\":[%.2f,%.2f,%.2f]}\n",
+                     ok ? "accepted" : "rejected", x, y, z);
+        } else {
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\",\"msg\":\"Invalid servo_cp format\"}\n");
+        }
+        send_json(client_fd, tx_buf);
+    }
+    else if (strncmp(rx_buf, "set_task", 8) == 0) {
+        int task_id = 0;
+        if (sscanf(rx_buf, "set_task id=%d", &task_id) == 1) {
+            set_surgical_mode(task_id);
+            audit_log_event("CONTROL", "operator", rx_buf);
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"task_id\":%d}\n", task_id);
+        } else {
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\"}\n");
+        }
+        send_json(client_fd, tx_buf);
+    }
+    else if (strncmp(rx_buf, "state_command", 13) == 0) {
+        char val[32];
+        if (sscanf(rx_buf, "state_command val=%31s", val) == 1) {
+            int st = CRTK_STATE_DISABLED;
+            if (strcmp(val, "enable") == 0) st = CRTK_STATE_ENABLED;
+            else if (strcmp(val, "pause") == 0) st = CRTK_STATE_PAUSED;
+            else if (strcmp(val, "home") == 0) st = CRTK_STATE_HOMING;
+            rt_submit_command_int(4 /* CMD_CRTK_STATE */, st, val);
+            audit_log_event("CRTK", "operator", val);
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"queued_state\":%d}\n", st);
+        } else {
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\"}\n");
+        }
+        send_json(client_fd, tx_buf);
+    }
+    else if (strncmp(rx_buf, "set_freq", 8) == 0) {
+        unsigned int hz = 1000;
+        if (sscanf(rx_buf, "set_freq hz=%u", &hz) == 1 && hz >= 100 && hz <= 2000) {
+            rt_submit_command_int(16 /* CMD_SET_FREQ */, (int)hz, NULL);
+            audit_log_event("CONFIG", "operator", rx_buf);
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"freq_hz\":%u}\n", hz);
+        } else {
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\",\"msg\":\"Freq must be 100..2000 Hz\"}\n");
+        }
+        send_json(client_fd, tx_buf);
+    }
+    else if (strncmp(rx_buf, "switch_hardware", 15) == 0) {
+        int hw_type = 0;
+        if (sscanf(rx_buf, "switch_hardware type=%d", &hw_type) == 1 && hw_type >= 0 && hw_type <= 1) {
+            rt_submit_command_int(17 /* CMD_SWITCH_HW */, hw_type, NULL);
+            audit_log_event("HAL", "operator", rx_buf);
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"hw_type\":%d}\n", hw_type);
+        } else {
+            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\",\"msg\":\"Invalid hardware type\"}\n");
+        }
+        send_json(client_fd, tx_buf);
+    }
+    else if (strcmp(rx_buf, "hal_reconnect") == 0) {
+        rt_submit_command_int(18 /* CMD_HAL_RECONNECT */, 0, NULL);
+        audit_log_event("HAL", "operator", "Reconnect requested");
+        send_json(client_fd, "{\"status\":\"ok\"}\n");
+    }
+    else if (strncmp(rx_buf, "ai_frame", 8) == 0) {
+        char key[32] = {0};
+        if (sscanf(rx_buf, "ai_frame name=%31s", key) == 1 && ai_set_test_frame(key)) {
+            audit_log_event("AI", "operator", rx_buf);
+            send_json(client_fd, "{\"status\":\"ok\"}\n");
+        } else {
+            send_json(client_fd, "{\"status\":\"error\"}\n");
+        }
+    }
+    else if (strcmp(rx_buf, "chaos_terminate_ai") == 0 || strcmp(rx_buf, "chaos_segfault") == 0) {
+        trigger_chaos_terminate_ai_worker();
+        audit_log_event("CHAOS", "operator", "Terminated AI worker process");
+        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"ai_terminated\"}\n");
+    }
+    else if (strcmp(rx_buf, "chaos_crash_ai") == 0) {
+        bool ok = trigger_chaos_spontaneous_ai_crash();
+        audit_log_event("CHAOS", "operator", "Triggered spontaneous AI child crash");
+        send_json(client_fd, ok ? "{\"status\":\"ok\",\"chaos\":\"ai_crashed\"}\n" : "{\"status\":\"error\"}\n");
+    }
+    else if (strncmp(rx_buf, "chaos_cpu_stress", 16) == 0 || strcmp(rx_buf, "chaos_cpu_storm") == 0) {
+        double dur = 3.0;
+        sscanf(rx_buf, "chaos_cpu_stress dur=%lf", &dur);
+        bool ok = trigger_chaos_cpu_stress(dur);
+        audit_log_event("CHAOS", "operator", "Started separate CPU stress process");
+        send_json(client_fd, ok ? "{\"status\":\"ok\",\"chaos\":\"cpu_stress\"}\n" : "{\"status\":\"error\"}\n");
+    }
+    else if (strcmp(rx_buf, "chaos_stop_stress") == 0) {
+        stop_chaos_cpu_stress();
+        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"stress_stopped\"}\n");
+    }
+    else if (strcmp(rx_buf, "chaos_invalid_sensor") == 0) {
+        trigger_chaos_invalid_telemetry();
+        audit_log_event("CHAOS", "operator", "Injected NaN sensor reading");
+        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"invalid_sensor\"}\n");
+    }
+    else if (strcmp(rx_buf, "chaos_stale_sensor") == 0) {
+        trigger_chaos_stale_sensor();
+        audit_log_event("CHAOS", "operator", "Injected stale sensor timestamp");
+        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"stale_sensor\"}\n");
+    }
+    else if (strcmp(rx_buf, "chaos_comm_timeout") == 0) {
+        trigger_chaos_comm_timeout();
+        audit_log_event("CHAOS", "operator", "Injected HAL comm timeout");
+        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"comm_timeout\"}\n");
+    }
+    else if (strcmp(rx_buf, "chaos_watchdog") == 0) {
+        trigger_chaos_watchdog_timeout();
+        audit_log_event("CHAOS", "operator", "Injected watchdog timeout");
+        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"watchdog\"}\n");
+    }
+    else if (strcmp(rx_buf, "chaos_deadline") == 0) {
+        trigger_chaos_deadline_violation();
+        audit_log_event("CHAOS", "operator", "Injected deadline overrun");
+        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"deadline\"}\n");
+    }
+    else if (strcmp(rx_buf, "chaos_queue_overflow") == 0) {
+        int dropped = trigger_chaos_queue_overflow();
+        audit_log_event("CHAOS", "operator", "Executed queue overflow test");
+        snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"rejected\":%d}\n", dropped);
+        send_json(client_fd, tx_buf);
+    }
+    else if (strcmp(rx_buf, "chaos_recover") == 0) {
+        bool ok = trigger_chaos_recover();
+        audit_log_event("CHAOS", "operator", ok ? "AI worker respawned" : "Recovery failed");
+        snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"%s\"}\n", ok ? "ok" : "error");
+        send_json(client_fd, tx_buf);
+    }
+    else {
+        send_json(client_fd, "{\"status\":\"error\",\"code\":400,\"msg\":\"Unknown command\"}\n");
+    }
+}
+
+/* Proper TCP Newline Framing & Partial Read Handling */
+static void handle_client(int client_fd) {
+    char line_buf[IPC_MAX_MSG_LEN + 2];
+    size_t line_len = 0;
+    bool oversized = false;
+
+    client_session_t sess;
+    memset(&sess, 0, sizeof(sess));
+    sess.window_start_ns = neurosurg_monotonic_ns();
+
 #ifdef _WIN32
-            shutdown(client_fd, SD_SEND);
+    DWORD rcv_to = 5000;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv_to, sizeof(rcv_to));
 #else
-            shutdown(client_fd, SHUT_WR);
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
-            break;
-        }
-        rx_buf[bytes] = '\0';
-        /* Strip trailing CR/LF */
-        while (bytes > 0 && (rx_buf[bytes - 1] == '\n' || rx_buf[bytes - 1] == '\r')) {
-            rx_buf[--bytes] = '\0';
-        }
-        if (bytes == 0) continue;
 
-        /* Sliding-window rate limiting: max 120 msgs/sec per connection */
-        uint64_t now_ns = neurosurg_monotonic_ns();
-        if (now_ns - window_start_ns > 1000000000ULL) {
-            window_start_ns = now_ns;
-            window_cmds = 0;
-        }
-        if (++window_cmds > 120) {
-            audit_log_event("SECURITY", "ipc_client", "Rate limit exceeded (>120 cmd/s)");
-            send_json(client_fd, "{\"status\":\"error\",\"code\":429,\"msg\":\"Rate limit exceeded\"}\n");
-            continue;
-        }
+    char chunk[256];
+    while (g_ipc_running) {
+        int n = recv(client_fd, chunk, sizeof(chunk), 0);
+        if (n <= 0) break;
 
-        /* Authentication Handshake */
-        if (strncmp(rx_buf, "AUTH ", 5) == 0) {
-            if (constant_time_eq(rx_buf + 5, g_control_token)) {
-                is_authenticated = true;
-                audit_log_event("AUTH", "ipc_client", "Control session authenticated");
-                send_json(client_fd, "{\"status\":\"ok\",\"role\":\"CONTROL\"}\n");
-            } else {
-                audit_log_event("SECURITY", "ipc_client", "Invalid AUTH token attempt");
-                send_json(client_fd, "{\"status\":\"error\",\"code\":401,\"msg\":\"Invalid control token\"}\n");
-            }
-            continue;
-        }
-
-        /* Optional inline token=<tok> check */
-        bool line_authed = is_authenticated;
-        const char *tok_ptr = strstr(rx_buf, "token=");
-        if (tok_ptr) {
-            char tok_val[64] = {0};
-            if (sscanf(tok_ptr, "token=%63s", tok_val) == 1 && constant_time_eq(tok_val, g_control_token)) {
-                line_authed = true;
-            }
-        }
-
-        /* Optional replay protection: seq=<n> must be strictly increasing */
-        const char *seq_ptr = strstr(rx_buf, "seq=");
-        if (seq_ptr) {
-            unsigned long long seq_val = 0;
-            if (sscanf(seq_ptr, "seq=%llu", &seq_val) == 1) {
-                if (seq_val <= last_seq) {
-                    audit_log_event("SECURITY", "ipc_client", "Replay sequence rejected");
-                    send_json(client_fd, "{\"status\":\"error\",\"code\":409,\"msg\":\"Stale/replayed sequence number\"}\n");
+        for (int i = 0; i < n; i++) {
+            char c = chunk[i];
+            if (c == '\n') {
+                if (oversized) {
+                    audit_log_event("SECURITY", "ipc_client", "Rejected oversized message (>512B)");
+                    send_json(client_fd, "{\"status\":\"error\",\"code\":413,\"msg\":\"Message exceeds 512B limit\"}\n");
+                    line_len = 0;
+                    oversized = false;
                     continue;
                 }
-                last_seq = seq_val;
-            }
-        }
-
-        /* =================================================================
-         * READ-ONLY MONITORING ENDPOINTS (No control token required)
-         * ================================================================= */
-        if (strcmp(rx_buf, "get_full_telemetry") == 0) {
-            const hardware_config_t *hw = hal_get_config();
-            double rcm_err = compute_rcm_deviation(&g_trocar, g_telemetry.joints.q);
-            snprintf(tx_buf, sizeof(tx_buf),
-                "{"
-                "\"status\":\"ok\","
-                "\"crtk_state\":%d,"
-                "\"safety_state\":\"%s\","
-                "\"fault_latched\":%s,"
-                "\"fault_acknowledged\":%s,"
-                "\"estop\":%s,"
-                "\"motion_authorized\":%s,"
-                "\"fault_mask\":%u,"
-                "\"fault_reason\":\"%s\","
-                "\"is_homed\":%s,"
-                "\"hw\":{"
-                  "\"type\":%d,\"name\":\"%s\",\"iface\":\"%s\",\"availability\":\"%s\","
-                  "\"connected\":%s,\"comm_healthy\":%s,\"rtt_us\":%.1f,\"bus_voltage\":%.1f,"
-                  "\"packets_sent\":%u,\"packets_received\":%u,\"timeouts\":%u,\"reconnects\":%u,"
-                  "\"noise_std\":%.5f,"
-                  "\"temps\":[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]"
-                "},"
-                "\"pos\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},"
-                "\"velocity\":%.2f,\"force\":%.2f,\"rcm_err\":%.3f,"
-                "\"jitter_us\":%.2f,\"max_jitter_us\":%.2f,\"exec_time_us\":%.2f,\"max_exec_us\":%.2f,"
-                "\"freq_hz\":%u,\"timing_mode\":\"%s\","
-                "\"total_cycles\":%llu,\"missed_deadlines\":%u,\"queue_dropped\":%u,"
-                "\"ai\":{"
-                  "\"alive\":%s,\"pid\":%d,\"heartbeat_age_ms\":%u,\"frames\":%u,"
-                  "\"detected\":%s,\"x_mm\":%.2f,\"y_mm\":%.2f,\"confidence\":%.3f,"
-                  "\"intrusion\":%s,\"dist_mm\":%.2f,\"source\":\"%s\",\"event\":\"%s\""
-                "},"
-                "\"joints\":[%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f],"
-                "\"torques\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
-                "\"recovery_count\":%u,"
-                "\"event\":\"%s\""
-                "}\n",
-                g_telemetry.crtk_state,
-                safety_state_name(g_safety_supervisor.state),
-                g_safety_supervisor.fault_latched ? "true" : "false",
-                g_safety_supervisor.fault_acknowledged ? "true" : "false",
-                g_safety_supervisor.estop_engaged ? "true" : "false",
-                g_telemetry.motion_authorized ? "true" : "false",
-                g_safety_supervisor.latched_fault_mask,
-                g_safety_supervisor.fault_reason,
-                g_telemetry.is_homed ? "true" : "false",
-                hw->hw_type, hw->hw_name, hw->interface_type, hw->availability_label,
-                hw->is_connected ? "true" : "false",
-                hw->comm_healthy ? "true" : "false",
-                hw->round_trip_latency_us, hw->bus_voltage_v,
-                hw->packets_sent, hw->packets_received, hw->comm_timeouts, hw->reconnect_attempts,
-                hw->fault_cfg.sensor_noise_std,
-                hw->motor_temps_c[0], hw->motor_temps_c[1], hw->motor_temps_c[2],
-                hw->motor_temps_c[3], hw->motor_temps_c[4], hw->motor_temps_c[5], hw->motor_temps_c[6],
-                json_safe_d(g_telemetry.cartesian.x), json_safe_d(g_telemetry.cartesian.y), json_safe_d(g_telemetry.cartesian.z),
-                json_safe_d(g_telemetry.cartesian.velocity), json_safe_d(g_telemetry.cartesian.force_mag), json_safe_d(rcm_err),
-                json_safe_d(g_telemetry.jitter.jitter_us),
-                (g_telemetry.jitter.max_interval_us > 0) ? json_safe_d(fabs(g_telemetry.jitter.max_interval_us - g_telemetry.jitter.expected_interval_us)) : 0.0,
-                json_safe_d(g_telemetry.jitter.exec_time_us), json_safe_d(g_telemetry.jitter.max_exec_time_us),
-                g_telemetry.jitter.target_freq_hz, g_telemetry.jitter.timing_mode,
-                (unsigned long long)g_telemetry.jitter.total_cycles,
-                g_telemetry.jitter.missed_deadlines,
-                rt_get_queue_overflow_count(),
-                g_telemetry.ai.worker_alive ? "true" : "false",
-                g_telemetry.ai.worker_pid,
-                g_telemetry.ai.heartbeat_age_ms,
-                g_telemetry.ai.frames_processed,
-                g_telemetry.ai.object_detected ? "true" : "false",
-                json_safe_d(g_telemetry.ai.detected_x_mm), json_safe_d(g_telemetry.ai.detected_y_mm),
-                json_safe_d(g_telemetry.ai.confidence),
-                g_telemetry.ai.restricted_zone_intrusion ? "true" : "false",
-                json_safe_d(g_telemetry.ai.obstacle_distance_mm),
-                g_telemetry.ai.source_label,
-                g_telemetry.ai.last_hazard_event,
-                json_safe_d(g_telemetry.joints.q[0]), json_safe_d(g_telemetry.joints.q[1]), json_safe_d(g_telemetry.joints.q[2]),
-                json_safe_d(g_telemetry.joints.q[3]), json_safe_d(g_telemetry.joints.q[4]), json_safe_d(g_telemetry.joints.q[5]), json_safe_d(g_telemetry.joints.q[6]),
-                json_safe_d(g_telemetry.joints.tau[0]), json_safe_d(g_telemetry.joints.tau[1]), json_safe_d(g_telemetry.joints.tau[2]),
-                json_safe_d(g_telemetry.joints.tau[3]), json_safe_d(g_telemetry.joints.tau[4]), json_safe_d(g_telemetry.joints.tau[5]), json_safe_d(g_telemetry.joints.tau[6]),
-                g_telemetry.recovery_count,
-                g_telemetry.last_event_msg
-            );
-            send_json(client_fd, tx_buf);
-            continue;
-        }
-        else if (strcmp(rx_buf, "get_measured_cp") == 0) {
-            snprintf(tx_buf, sizeof(tx_buf),
-                     "{\"status\":\"ok\",\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"vel\":%.2f,\"force\":%.2f,\"rcm_err\":%.3f}\n",
-                     g_telemetry.cartesian.x, g_telemetry.cartesian.y, g_telemetry.cartesian.z,
-                     g_telemetry.cartesian.velocity, g_telemetry.cartesian.force_mag,
-                     compute_rcm_deviation(&g_trocar, g_telemetry.joints.q));
-            send_json(client_fd, tx_buf);
-            continue;
-        }
-        else if (strcmp(rx_buf, "get_measured_js") == 0) {
-            snprintf(tx_buf, sizeof(tx_buf),
-                     "{\"status\":\"ok\",\"q\":[%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f],\"tau\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}\n",
-                     g_telemetry.joints.q[0], g_telemetry.joints.q[1], g_telemetry.joints.q[2],
-                     g_telemetry.joints.q[3], g_telemetry.joints.q[4], g_telemetry.joints.q[5], g_telemetry.joints.q[6],
-                     g_telemetry.joints.tau[0], g_telemetry.joints.tau[1], g_telemetry.joints.tau[2],
-                     g_telemetry.joints.tau[3], g_telemetry.joints.tau[4], g_telemetry.joints.tau[5], g_telemetry.joints.tau[6]);
-            send_json(client_fd, tx_buf);
-            continue;
-        }
-        else if (strcmp(rx_buf, "get_audit_log") == 0) {
-            get_audit_log_json(tx_buf, sizeof(tx_buf));
-            send_json(client_fd, tx_buf);
-            continue;
-        }
-        else if (strcmp(rx_buf, "discover_hardware") == 0) {
-            hal_discover_hardware(tx_buf, sizeof(tx_buf));
-            strncat(tx_buf, "\n", sizeof(tx_buf) - strlen(tx_buf) - 1);
-            send_json(client_fd, tx_buf);
-            continue;
-        }
-
-        /* =================================================================
-         * PRIVILEGED CONTROL & FAULT-INJECTION COMMANDS (Auth Required!)
-         * ================================================================= */
-        if (!line_authed) {
-            audit_log_event("SECURITY", "ipc_client", rx_buf);
-            send_json(client_fd, "{\"status\":\"error\",\"code\":403,\"msg\":\"Authorization required for control command\"}\n");
-            continue;
-        }
-
-        if (strncmp(rx_buf, "authorize_motion", 16) == 0) {
-            int val = 0;
-            if (sscanf(rx_buf, "authorize_motion val=%d", &val) == 1) {
-                char err[128] = {0};
-                bool ok = safety_authorize_motion(&g_safety_supervisor, val != 0, err, sizeof(err));
-                audit_log_event("CONTROL", "operator", val ? "Motion authorized" : "Motion de-authorized");
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"%s\",\"authorized\":%s,\"msg\":\"%s\"}\n",
-                         ok ? "ok" : "error", g_safety_supervisor.motion_authorized ? "true" : "false", err);
-            } else {
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\",\"msg\":\"Invalid authorize_motion syntax\"}\n");
-            }
-            send_json(client_fd, tx_buf);
-        }
-        else if (strncmp(rx_buf, "estop", 5) == 0) {
-            safety_trigger_estop(&g_safety_supervisor, "Operator triggered Emergency Stop");
-            g_telemetry.crtk_state = CRTK_STATE_FAULT;
-            audit_log_event("SAFETY", "operator", "Emergency Stop engaged");
-            send_json(client_fd, "{\"status\":\"ok\",\"estop\":true}\n");
-        }
-        else if (strncmp(rx_buf, "ack_fault", 9) == 0) {
-            safety_acknowledge_fault(&g_safety_supervisor, "operator");
-            audit_log_event("SAFETY", "operator", "Fault acknowledged");
-            send_json(client_fd, "{\"status\":\"ok\",\"acknowledged\":true}\n");
-        }
-        else if (strncmp(rx_buf, "recover_safety", 14) == 0) {
-            char err[128] = {0};
-            bool ok = safety_controlled_recovery(&g_safety_supervisor, err, sizeof(err));
-            if (ok) {
-                g_telemetry.crtk_state = CRTK_STATE_DISABLED;
-                audit_log_event("SAFETY", "operator", "Controlled recovery to SAFE_IDLE");
-            }
-            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"%s\",\"msg\":\"%s\"}\n", ok ? "ok" : "error", err);
-            send_json(client_fd, tx_buf);
-        }
-        else if (strncmp(rx_buf, "servo_cp", 8) == 0) {
-            double x = 0, y = 0, z = 0, grip = -1.0;
-            int n = sscanf(rx_buf, "servo_cp x=%lf y=%lf z=%lf grip=%lf", &x, &y, &z, &grip);
-            if (n >= 3) {
-                bool ok = set_cartesian_target(x, y, z);
-                if (ok && n == 4 && grip >= 0.0) set_gripper_target(grip * (3.141592653589793 / 180.0));
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"%s\",\"target\":[%.2f,%.2f,%.2f]}\n",
-                         ok ? "accepted" : "rejected", x, y, z);
-            } else {
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\",\"msg\":\"Invalid servo_cp format\"}\n");
-            }
-            send_json(client_fd, tx_buf);
-        }
-        else if (strncmp(rx_buf, "set_task", 8) == 0) {
-            int task_id = 0;
-            if (sscanf(rx_buf, "set_task id=%d", &task_id) == 1) {
-                set_surgical_mode(task_id);
-                audit_log_event("CONTROL", "operator", rx_buf);
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"task_id\":%d}\n", task_id);
-            } else {
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\"}\n");
-            }
-            send_json(client_fd, tx_buf);
-        }
-        else if (strncmp(rx_buf, "state_command", 13) == 0) {
-            char val[32];
-            if (sscanf(rx_buf, "state_command val=%31s", val) == 1) {
-                if (strcmp(val, "enable") == 0) {
-                    if (g_safety_supervisor.fault_latched || g_safety_supervisor.estop_engaged) {
-                        send_json(client_fd, "{\"status\":\"error\",\"msg\":\"Fault latched; ack & recover first\"}\n");
-                        continue;
-                    }
-                    if (!g_safety_supervisor.motion_authorized) {
-                        send_json(client_fd, "{\"status\":\"error\",\"msg\":\"Motion not authorized\"}\n");
-                        continue;
-                    }
-                    g_telemetry.crtk_state = CRTK_STATE_ENABLED;
-                } else if (strcmp(val, "disable") == 0) {
-                    g_telemetry.crtk_state = CRTK_STATE_DISABLED;
-                } else if (strcmp(val, "pause") == 0) {
-                    g_telemetry.crtk_state = CRTK_STATE_PAUSED;
-                } else if (strcmp(val, "home") == 0) {
-                    g_telemetry.crtk_state = CRTK_STATE_HOMING;
+                while (line_len > 0 && line_buf[line_len - 1] == '\r') {
+                    line_len--;
                 }
-                audit_log_event("CRTK", "operator", val);
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"state\":%d}\n", g_telemetry.crtk_state);
+                line_buf[line_len] = '\0';
+                if (line_len > 0) {
+                    process_command_line(client_fd, &sess, line_buf);
+                }
+                line_len = 0;
             } else {
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\"}\n");
+                if (!oversized) {
+                    if (line_len < IPC_MAX_MSG_LEN) {
+                        line_buf[line_len++] = c;
+                    } else {
+                        oversized = true;
+                    }
+                }
             }
-            send_json(client_fd, tx_buf);
-        }
-        else if (strncmp(rx_buf, "set_freq", 8) == 0) {
-            unsigned int hz = 1000;
-            if (sscanf(rx_buf, "set_freq hz=%u", &hz) == 1 && rt_set_frequency_hz(hz)) {
-                audit_log_event("CONFIG", "operator", rx_buf);
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"freq_hz\":%u}\n", hz);
-            } else {
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\",\"msg\":\"Freq must be 100..2000 Hz\"}\n");
-            }
-            send_json(client_fd, tx_buf);
-        }
-        else if (strncmp(rx_buf, "switch_hardware", 15) == 0) {
-            int hw_type = 0;
-            if (sscanf(rx_buf, "switch_hardware type=%d", &hw_type) == 1 && hw_type >= 0 && hw_type <= 1) {
-                hal_switch_hardware((hardware_type_t)hw_type);
-                audit_log_event("HAL", "operator", rx_buf);
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"hw_type\":%d}\n", hw_type);
-            } else {
-                snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"error\",\"msg\":\"Invalid hardware type\"}\n");
-            }
-            send_json(client_fd, tx_buf);
-        }
-        else if (strncmp(rx_buf, "hal_reconnect", 13) == 0) {
-            bool ok = hal_attempt_reconnect();
-            audit_log_event("HAL", "operator", ok ? "Reconnected" : "Reconnect failed (UNAVAILABLE)");
-            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"%s\"}\n", ok ? "ok" : "error");
-            send_json(client_fd, tx_buf);
-        }
-        else if (strncmp(rx_buf, "ai_frame", 8) == 0) {
-            char key[32] = {0};
-            if (sscanf(rx_buf, "ai_frame name=%31s", key) == 1 && ai_set_test_frame(key)) {
-                audit_log_event("AI", "operator", rx_buf);
-                send_json(client_fd, "{\"status\":\"ok\"}\n");
-            } else {
-                send_json(client_fd, "{\"status\":\"error\"}\n");
-            }
-        }
-        else if (strcmp(rx_buf, "chaos_segfault") == 0) {
-            trigger_chaos_segfault();
-            audit_log_event("CHAOS", "operator", "Terminated AI worker process");
-            send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"ai_killed\"}\n");
-        }
-        else if (strcmp(rx_buf, "chaos_cpu_storm") == 0) {
-            trigger_chaos_cpu_storm();
-            audit_log_event("CHAOS", "operator", "Started CPU stress thread");
-            send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"cpu_storm\"}\n");
-        }
-        else if (strcmp(rx_buf, "chaos_invalid_sensor") == 0) {
-            trigger_chaos_invalid_telemetry();
-            audit_log_event("CHAOS", "operator", "Injected NaN sensor reading");
-            send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"invalid_sensor\"}\n");
-        }
-        else if (strcmp(rx_buf, "chaos_stale_sensor") == 0) {
-            trigger_chaos_stale_sensor();
-            audit_log_event("CHAOS", "operator", "Injected stale sensor timestamp");
-            send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"stale_sensor\"}\n");
-        }
-        else if (strcmp(rx_buf, "chaos_comm_timeout") == 0) {
-            trigger_chaos_comm_timeout();
-            audit_log_event("CHAOS", "operator", "Injected HAL comm timeout");
-            send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"comm_timeout\"}\n");
-        }
-        else if (strcmp(rx_buf, "chaos_watchdog") == 0) {
-            trigger_chaos_watchdog_timeout();
-            audit_log_event("CHAOS", "operator", "Injected watchdog timeout");
-            send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"watchdog\"}\n");
-        }
-        else if (strcmp(rx_buf, "chaos_deadline") == 0) {
-            trigger_chaos_deadline_violation();
-            audit_log_event("CHAOS", "operator", "Injected deadline overrun");
-            send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"deadline\"}\n");
-        }
-        else if (strcmp(rx_buf, "chaos_queue_overflow") == 0) {
-            int dropped = trigger_chaos_queue_overflow();
-            audit_log_event("CHAOS", "operator", "Executed queue overflow test");
-            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"ok\",\"rejected\":%d}\n", dropped);
-            send_json(client_fd, tx_buf);
-        }
-        else if (strcmp(rx_buf, "chaos_recover") == 0) {
-            bool ok = trigger_chaos_recover();
-            audit_log_event("CHAOS", "operator", ok ? "Process & fault recovery succeeded" : "Recovery failed");
-            snprintf(tx_buf, sizeof(tx_buf), "{\"status\":\"%s\",\"pid\":%d}\n",
-                     ok ? "ok" : "error", g_telemetry.ai.worker_pid);
-            send_json(client_fd, tx_buf);
-        }
-        else {
-            send_json(client_fd, "{\"status\":\"error\",\"code\":400,\"msg\":\"Unknown command\"}\n");
         }
     }
     closesocket(client_fd);
@@ -529,12 +575,12 @@ static void* client_worker_thread(void *arg) {
     int fd = *(int*)arg;
     free(arg);
     handle_client(fd);
+    atomic_fetch_sub(&g_active_clients, 1);
     return NULL;
 }
 
 static void* ipc_server_thread(void* arg) {
     (void)arg;
-
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return NULL;
@@ -546,40 +592,43 @@ static void* ipc_server_thread(void* arg) {
     int opt = 1;
     setsockopt(g_server_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 
-    /* Restrict binding to loopback 127.0.0.1 */
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
     addr.sin_port = htons(IPC_SERVER_PORT);
 
-    if (bind(g_server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("[IPC Server] bind(127.0.0.1) failed");
+    if (bind(g_server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ||
+        listen(g_server_fd, 16) < 0) {
         closesocket(g_server_fd);
         g_server_fd = -1;
         return NULL;
     }
 
-    if (listen(g_server_fd, 16) < 0) {
-        closesocket(g_server_fd);
-        g_server_fd = -1;
-        return NULL;
-    }
-
-    printf("[IPC Server] Listening on 127.0.0.1:%d (Token Auth + Rate Limit Active)\n", IPC_SERVER_PORT);
+    printf("[IPC Server] 127.0.0.1:%d | Max Clients: %d | Control Auth: %s\n",
+           IPC_SERVER_PORT, IPC_MAX_CLIENTS, g_control_enabled ? "CONFIGURED" : "DISABLED (no NEUROSURG_CONTROL_TOKEN)");
 
     while (g_ipc_running) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         int client_fd = (int)accept(g_server_fd, (struct sockaddr*)&client_addr, &client_len);
         if (client_fd < 0) continue;
+
+        if (atomic_load(&g_active_clients) >= IPC_MAX_CLIENTS) {
+            send_json(client_fd, "{\"status\":\"error\",\"code\":503,\"msg\":\"Max client connections reached\"}\n");
+            closesocket(client_fd);
+            continue;
+        }
+
         int *fd_arg = malloc(sizeof(int));
         if (fd_arg) {
             *fd_arg = client_fd;
+            atomic_fetch_add(&g_active_clients, 1);
             pthread_t ctid;
             if (pthread_create(&ctid, NULL, client_worker_thread, fd_arg) == 0) {
                 pthread_detach(ctid);
             } else {
+                atomic_fetch_sub(&g_active_clients, 1);
                 free(fd_arg);
                 closesocket(client_fd);
             }
@@ -600,10 +649,15 @@ static void* ipc_server_thread(void* arg) {
 
 int start_ipc_server(void) {
     const char *env_tok = getenv("NEUROSURG_CONTROL_TOKEN");
-    if (env_tok && strlen(env_tok) >= 8 && strlen(env_tok) < sizeof(g_control_token)) {
+    if (env_tok && strlen(env_tok) >= IPC_MIN_TOKEN_LEN && strlen(env_tok) < sizeof(g_control_token)) {
         snprintf(g_control_token, sizeof(g_control_token), "%s", env_tok);
+        g_control_enabled = true;
+    } else {
+        g_control_enabled = false;
+        g_control_token[0] = '\0';
+        fprintf(stderr, "[SECURITY] NEUROSURG_CONTROL_TOKEN not configured (>=16 chars). Privileged control disabled.\n");
     }
-    audit_log_event("SYSTEM", "ipc_server", "Starting loopback IPC server with token auth");
+    audit_log_event("SYSTEM", "ipc_server", g_control_enabled ? "IPC started (token configured)" : "IPC started (monitoring-only)");
     g_ipc_running = true;
     return pthread_create(&g_ipc_thread, NULL, ipc_server_thread, NULL);
 }

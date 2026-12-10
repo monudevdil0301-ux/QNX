@@ -22,7 +22,8 @@ HOST = "127.0.0.1"
 PORT = 8080
 IPC_HOST = "127.0.0.1"
 IPC_PORT = 9876
-CONTROL_TOKEN = os.environ.get("NEUROSURG_CONTROL_TOKEN", "NSRT-DEV-9876-SECURE")
+CONTROL_TOKEN = os.environ.get("NEUROSURG_CONTROL_TOKEN", "")
+CONTROL_ENABLED = len(CONTROL_TOKEN) >= 16
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 
 g_state_lock = threading.Lock()
@@ -34,23 +35,38 @@ g_last_fault_str = ""
 g_last_recovery_count = 0
 
 
-def query_c_engine(command, timeout=0.25, privileged=False):
-    """Communicate with the C engine on 127.0.0.1:9876."""
+def _recv_line(sock):
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > 32768:
+            break
+    line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+    return json.loads(line) if line else None
+
+
+def query_c_engine(command, timeout=0.3, privileged=False):
+    """Communicate with the C engine on 127.0.0.1:9876 using newline framing."""
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout)
         s.connect((IPC_HOST, IPC_PORT))
         if privileged:
+            if not CONTROL_ENABLED:
+                s.close()
+                return {"status": "error", "code": 503, "msg": "Control disabled: NEUROSURG_CONTROL_TOKEN not configured"}
             s.sendall(f"AUTH {CONTROL_TOKEN}\n".encode("utf-8"))
-            auth_resp = s.recv(1024).decode("utf-8")
-            auth_json = json.loads(auth_resp.splitlines()[0])
-            if auth_json.get("status") != "ok":
+            auth_json = _recv_line(s)
+            if not auth_json or auth_json.get("status") != "ok":
                 s.close()
                 return auth_json
         s.sendall((command.strip() + "\n").encode("utf-8"))
-        response = s.recv(8192).decode("utf-8")
+        resp = _recv_line(s)
         s.close()
-        return json.loads(response.splitlines()[0])
+        return resp
     except Exception:
         return None
 
@@ -201,6 +217,9 @@ class NeuroSurgHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/api/command":
+            if not CONTROL_ENABLED:
+                self._send_json(503, {"status": "error", "code": 503, "msg": "Control disabled: NEUROSURG_CONTROL_TOKEN not configured"})
+                return
             token = self.headers.get("X-Auth-Token", "")
             if token != CONTROL_TOKEN:
                 self._send_json(401, {"status": "error", "code": 401, "msg": "Unauthorized: valid X-Auth-Token required"})
