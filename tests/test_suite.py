@@ -3,6 +3,7 @@
 NeuroSurg-RT 2.1 Automated Integration, Security, AI, Process Recovery & QNX Check Suite
 """
 
+import atexit
 import json
 import os
 import socket
@@ -18,6 +19,15 @@ SERVER_PY = os.path.join(BASE_DIR, "dashboard", "server.py")
 AI_WORKER = os.path.join(BASE_DIR, "scripts", "ai_vision_worker.py")
 RESMGR_C = os.path.join(BASE_DIR, "src", "resmgr_actuator.c")
 TEST_TOKEN = "UNIT-TEST-CONFIGURED-SECRET-2026"
+
+
+def is_port_open(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.2)
+    try:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        s.close()
 
 
 def recv_line(sock):
@@ -69,16 +79,54 @@ def http_post(path, payload, token=None):
 class TestNeuroSurgPlatform(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if is_port_open(9876) or is_port_open(8080):
+            raise RuntimeError("Port conflict: 9876 or 8080 already in use by pre-existing process")
+
         env = os.environ.copy()
         env["NEUROSURG_CONTROL_TOKEN"] = TEST_TOKEN
         cls.c_proc = subprocess.Popen(
             [C_EXE], cwd=BASE_DIR, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
-        time.sleep(1.5)
+        cls.srv_proc = None
+
+        def _cleanup():
+            for p in (cls.srv_proc, cls.c_proc):
+                if p and p.poll() is None:
+                    try:
+                        p.terminate()
+                        p.wait(timeout=3)
+                    except Exception:
+                        p.kill()
+        atexit.register(_cleanup)
+
+        # Wait for C engine port & first RT cycle
+        for _ in range(30):
+            if cls.c_proc.poll() is not None:
+                raise RuntimeError("C engine exited prematurely during startup")
+            if is_port_open(9876):
+                t0 = ipc_send(["get_full_telemetry"])[0]
+                if t0.get("total_cycles", 0) >= 1:
+                    break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("C engine did not become ready on 127.0.0.1:9876")
+
         cls.srv_proc = subprocess.Popen(
             ["py", SERVER_PY], cwd=BASE_DIR, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
-        time.sleep(1.5)
+        for _ in range(30):
+            if cls.srv_proc.poll() is not None:
+                raise RuntimeError("HTTP server exited prematurely during startup")
+            if is_port_open(8080):
+                try:
+                    code, _ = http_get("/api/system_config")
+                    if code == 200:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("HTTP server did not become ready on 127.0.0.1:8080")
 
     @classmethod
     def tearDownClass(cls):
@@ -200,11 +248,13 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         t_persist = ipc_send(["get_full_telemetry"])[0]
         self.assertTrue(t_persist["fault_latched"])
 
-        # Clear fault injector -> ack -> recover succeeds into SAFE_IDLE
-        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover", "ack_fault", "recover_safety"])
-        time.sleep(0.1)
+        # Clear fault injector, wait for fresh valid sensor read, then ack -> recover
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover"])
+        time.sleep(0.05)
+        ipc_send([f"AUTH {TEST_TOKEN}", "ack_fault", "recover_safety"])
+        time.sleep(0.05)
         t_cleared = ipc_send(["get_full_telemetry"])[0]
-        self.assertFalse(t_cleared["fault_latched"])
+        self.assertFalse(t_cleared["fault_latched"], f"Expected cleared fault, got: {t_cleared}")
         self.assertEqual(t_cleared["safety_state"], "SAFE_IDLE")
 
         # 2. Engage E-STOP, ack without confirm -> recovery must be denied
@@ -266,24 +316,28 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         ipc_send([f"AUTH {TEST_TOKEN}", "authorize_motion val=1", "chaos_stale_sensor"])
         time.sleep(0.4)
         t_stale = ipc_send(["get_full_telemetry"])[0]
-        self.assertTrue(t_stale["fault_latched"])
+        self.assertTrue(t_stale["fault_latched"], f"Expected stale fault, got: {t_stale}")
         self.assertFalse(t_stale["motion_authorized"])
-        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover", "ack_fault", "recover_safety"])
-        time.sleep(0.1)
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover"])
+        time.sleep(0.05)
+        ipc_send([f"AUTH {TEST_TOKEN}", "ack_fault", "recover_safety"])
+        time.sleep(0.05)
         t_rec1 = ipc_send(["get_full_telemetry"])[0]
-        self.assertEqual(t_rec1["safety_state"], "SAFE_IDLE")
+        self.assertEqual(t_rec1["safety_state"], "SAFE_IDLE", f"Stale recovery failed: {t_rec1}")
         self.assertFalse(t_rec1["motion_authorized"])
 
         # Watchdog fault when motion authorized -> latches fault -> recover to SAFE_IDLE
         ipc_send([f"AUTH {TEST_TOKEN}", "authorize_motion val=1", "chaos_watchdog"])
         time.sleep(0.65)
         t_wd = ipc_send(["get_full_telemetry"])[0]
-        self.assertTrue(t_wd["fault_latched"])
+        self.assertTrue(t_wd["fault_latched"], f"Expected watchdog fault, got: {t_wd}")
         self.assertFalse(t_wd["motion_authorized"])
-        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover", "ack_fault", "recover_safety"])
-        time.sleep(0.1)
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover"])
+        time.sleep(0.05)
+        ipc_send([f"AUTH {TEST_TOKEN}", "ack_fault", "recover_safety"])
+        time.sleep(0.05)
         t_rec2 = ipc_send(["get_full_telemetry"])[0]
-        self.assertEqual(t_rec2["safety_state"], "SAFE_IDLE")
+        self.assertEqual(t_rec2["safety_state"], "SAFE_IDLE", f"Watchdog recovery failed: {t_rec2}")
         self.assertFalse(t_rec2["motion_authorized"])
 
         # Intentional AI termination -> TERMINATED -> restart with new PID

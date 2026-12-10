@@ -194,11 +194,18 @@ static void* stress_reader_thread(void *arg) {
                 atomic_fetch_add(&g_torn_reads, 1);
             }
         }
+        ai_perception_state_t ai;
+        if (ai_mailbox_read(&ai)) {
+            if (fabs(ai.detected_x_mm - (double)ai.frames_processed) > 1e-6 ||
+                fabs(ai.detected_y_mm - ((double)ai.frames_processed * 3.0)) > 1e-6) {
+                atomic_fetch_add(&g_torn_reads, 1);
+            }
+        }
     }
     return NULL;
 }
 
-static void test_multithreaded_seqlock_stress(void) {
+static void test_multithreaded_exclusive_slot_stress(void) {
     state_table_init(&g_stress_tbl);
     telemetry_snapshot_init();
     atomic_store(&g_stress_done, false);
@@ -215,6 +222,9 @@ static void test_multithreaded_seqlock_stress(void) {
 
         system_telemetry_t s = { .jitter = { .total_cycles = k }, .cartesian = { .x = (double)k, .y = (double)k * 2.0, .z = 120.0 } };
         telemetry_snapshot_publish(&s);
+
+        ai_perception_state_t a = { .frames_processed = (uint32_t)k, .detected_x_mm = (double)k, .detected_y_mm = (double)k * 3.0 };
+        ai_mailbox_publish(&a);
     }
 
     atomic_store_explicit(&g_stress_done, true, memory_order_release);
@@ -223,13 +233,13 @@ static void test_multithreaded_seqlock_stress(void) {
 }
 
 int main(void) {
-    printf("=== NeuroSurg-RT 2.1 C Core & Concurrency Stress Tests ===\n");
+    printf("=== NeuroSurg-RT 2.3 C Core & Exclusive Slot Stress Tests ===\n");
     RUN_TEST(test_kinematics_fk_ik_roundtrip);
     RUN_TEST(test_kinematics_singularity_and_invalid);
     RUN_TEST(test_safety_filters_step_clipping);
     RUN_TEST(test_safety_recovery_rejections_and_estop_confirm);
     RUN_TEST(test_hal_software_plant_and_unavailable_stub);
-    RUN_TEST(test_multithreaded_seqlock_stress);
+    RUN_TEST(test_multithreaded_exclusive_slot_stress);
     printf("ALL %d C TESTS PASSED!\n", g_tests_passed);
     return 0;
 }

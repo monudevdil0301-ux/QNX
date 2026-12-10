@@ -67,7 +67,8 @@ typedef struct {
 } jitter_stats_t;
 
 typedef struct {
-    atomic_uint      readers; /* Active reader refcount for C11-safe disjoint slot access */
+    atomic_uint      ctrl; /* Bit 31: SLOT_WRITING, Bits 0..30: active reader count (0 = FREE) */
+    uint64_t         gen;  /* Publication generation for identity validation */
     uint64_t         tic_id;
     uint64_t         timestamp_ns;
     crtk_state_t     state;
@@ -80,9 +81,10 @@ typedef struct {
 } state_entry_t;
 
 typedef struct {
-    state_entry_t entries[STATE_TABLE_HISTORY_SIZE];
-    atomic_uint   head_idx;
-    uint32_t      table_size;
+    state_entry_t         entries[STATE_TABLE_HISTORY_SIZE];
+    atomic_uint_least64_t head_ref; /* Packed (gen << 16) | head_idx */
+    atomic_uint_least64_t next_gen;
+    uint32_t              table_size;
 } qnx_state_table_t;
 
 typedef struct {

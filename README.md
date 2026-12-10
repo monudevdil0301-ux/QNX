@@ -36,11 +36,11 @@ gcc -O2 -Wall -Wextra -std=c11 -D_GNU_SOURCE main.c resmgr_actuator.c rt_control
 
 ### Run Automated Tests
 ```powershell
-# 1. C Core Unit Tests (6 tests)
-gcc -O2 -Wall -Wextra -std=c11 tests/test_c_core.c src/rcm_kinematics.c src/safety_filters.c src/safety_supervisor.c src/hal_robot.c src/state_table.c -lm -o tests/test_c_core.exe
+# 1. C Core Unit & Exclusive-Slot Stress Tests (6 tests, MinGW GCC on Windows Host)
+gcc -O2 -Wall -Wextra -std=c11 tests/test_c_core.c src/rcm_kinematics.c src/safety_filters.c src/safety_supervisor.c src/hal_robot.c src/state_table.c -lpthread -lm -o tests/test_c_core.exe
 .\tests\test_c_core.exe
 
-# 2. Full Integration, Security, AI & Process Recovery Suite (8 tests)
+# 2. Full Integration, Security, AI & Reliability Suite (9 tests, Python 3 on Windows Host)
 py tests/test_suite.py
 ```
 

@@ -20,7 +20,6 @@ extern volatile bool g_system_running;
 bool rt_submit_command_int(int cmd_type, int int_val, const char *str_val);
 
 qnx_state_table_t g_state_table = {
-    .head_idx = 0,
     .table_size = STATE_TABLE_HISTORY_SIZE
 };
 
