@@ -113,42 +113,51 @@ bool state_table_get_latest(const qnx_state_table_t *table_const, state_entry_t 
 }
 
 bool state_table_get_history(const qnx_state_table_t *table_const, uint32_t tics_ago, state_entry_t *out_entry) {
-    if (tics_ago >= STATE_TABLE_HISTORY_SIZE - 4) return false;
+    if (tics_ago >= STATE_TABLE_HISTORY_SIZE) return false;
+    if (tics_ago == 0) return state_table_get_latest(table_const, out_entry);
+
     qnx_state_table_t *table = (qnx_state_table_t *)table_const;
     if (!table || !out_entry) return false;
 
-    for (int attempt = 0; attempt < 16; attempt++) {
+    for (int attempt = 0; attempt < 8; attempt++) {
         uint64_t pub = atomic_load_explicit(&table->head_ref, memory_order_acquire);
+        uint64_t cur_gen = unpack_gen(pub);
+        if (cur_gen <= tics_ago) {
+            return false; /* Requested generation has not been published yet */
+        }
+        uint64_t expected_gen = cur_gen - tics_ago;
         unsigned int head = unpack_idx(pub);
-        unsigned int idx = (head + STATE_TABLE_HISTORY_SIZE - tics_ago) % STATE_TABLE_HISTORY_SIZE;
-        state_entry_t *slot = &table->entries[idx];
 
-        uint32_t c = atomic_load_explicit(&slot->ctrl, memory_order_acquire);
-        while (!(c & SLOT_WRITING_BIT)) {
-            if (atomic_compare_exchange_weak_explicit(
-                    &slot->ctrl, &c, c + 1,
-                    memory_order_acq_rel, memory_order_acquire)) {
-                uint64_t cur_pub = atomic_load_explicit(&table->head_ref, memory_order_acquire);
-                unsigned int cur_head = unpack_idx(cur_pub);
-                if (((cur_head + STATE_TABLE_HISTORY_SIZE - idx) % STATE_TABLE_HISTORY_SIZE) < (STATE_TABLE_HISTORY_SIZE - 4)) {
-                    out_entry->tic_id       = slot->tic_id;
-                    out_entry->timestamp_ns = slot->timestamp_ns;
-                    out_entry->state        = slot->state;
-                    out_entry->is_homed     = slot->is_homed;
-                    out_entry->is_busy      = slot->is_busy;
-                    out_entry->cartesian    = slot->cartesian;
-                    out_entry->joints       = slot->joints;
-                    out_entry->jitter_us    = slot->jitter_us;
-                    out_entry->exec_time_us = slot->exec_time_us;
+        /* Search ring starting from nominal offset (handles writer skipping pinned slots) */
+        for (unsigned int i = 0; i < STATE_TABLE_HISTORY_SIZE; i++) {
+            unsigned int idx = (head + STATE_TABLE_HISTORY_SIZE - ((tics_ago + i) % STATE_TABLE_HISTORY_SIZE)) % STATE_TABLE_HISTORY_SIZE;
+            state_entry_t *slot = &table->entries[idx];
+
+            uint32_t c = atomic_load_explicit(&slot->ctrl, memory_order_acquire);
+            while (!(c & SLOT_WRITING_BIT)) {
+                if (atomic_compare_exchange_weak_explicit(
+                        &slot->ctrl, &c, c + 1,
+                        memory_order_acq_rel, memory_order_acquire)) {
+                    if (slot->gen == expected_gen) {
+                        out_entry->tic_id       = slot->tic_id;
+                        out_entry->timestamp_ns = slot->timestamp_ns;
+                        out_entry->state        = slot->state;
+                        out_entry->is_homed     = slot->is_homed;
+                        out_entry->is_busy      = slot->is_busy;
+                        out_entry->cartesian    = slot->cartesian;
+                        out_entry->joints       = slot->joints;
+                        out_entry->jitter_us    = slot->jitter_us;
+                        out_entry->exec_time_us = slot->exec_time_us;
+                        atomic_fetch_sub_explicit(&slot->ctrl, 1, memory_order_release);
+                        return true;
+                    }
                     atomic_fetch_sub_explicit(&slot->ctrl, 1, memory_order_release);
-                    return true;
+                    break;
                 }
-                atomic_fetch_sub_explicit(&slot->ctrl, 1, memory_order_release);
-                break;
             }
         }
     }
-    return false;
+    return false; /* Requested generation overwritten or unavailable */
 }
 
 /* =========================================================================

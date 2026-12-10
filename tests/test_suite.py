@@ -19,6 +19,8 @@ SERVER_PY = os.path.join(BASE_DIR, "dashboard", "server.py")
 AI_WORKER = os.path.join(BASE_DIR, "scripts", "ai_vision_worker.py")
 RESMGR_C = os.path.join(BASE_DIR, "src", "resmgr_actuator.c")
 TEST_TOKEN = "UNIT-TEST-CONFIGURED-SECRET-2026"
+IPC_PORT = 9876
+HTTP_PORT = 8080
 
 
 def is_port_open(port):
@@ -28,6 +30,36 @@ def is_port_open(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
     finally:
         s.close()
+
+
+def describe_port_owner(port):
+    """Best-effort reporting of owning PID/process without killing anything."""
+    try:
+        if os.name == "nt":
+            out = subprocess.check_output(["netstat", "-ano", "-p", "TCP"], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                if f":{port} " in line and "LISTENING" in line:
+                    pid = line.strip().split()[-1]
+                    tlist = subprocess.check_output(["tasklist", "/FI", f"PID eq {pid}", "/NH"], text=True, stderr=subprocess.DEVNULL).strip()
+                    return f"PID {pid} ({tlist})"
+        else:
+            out = subprocess.check_output(["lsof", "-i", f":{port}", "-sTCP:LISTEN"], text=True, stderr=subprocess.DEVNULL)
+            return out.strip().splitlines()[-1]
+    except Exception:
+        pass
+    return "unknown process"
+
+
+def alloc_free_port(preferred):
+    if not is_port_open(preferred):
+        return preferred
+    owner = describe_port_owner(preferred)
+    print(f"[Test Harness] Port {preferred} occupied by {owner}; selecting isolated port.")
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
 
 
 def recv_line(sock):
@@ -41,10 +73,11 @@ def recv_line(sock):
     return json.loads(line)
 
 
-def ipc_send(lines, port=9876):
+def ipc_send(lines, port=None):
+    target_port = port if port is not None else IPC_PORT
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(3.0)
-    s.connect(("127.0.0.1", port))
+    s.connect(("127.0.0.1", target_port))
     responses = []
     try:
         for line in lines:
@@ -56,7 +89,7 @@ def ipc_send(lines, port=9876):
 
 
 def http_get(path):
-    with urllib.request.urlopen(f"http://127.0.0.1:8080{path}", timeout=3.0) as r:
+    with urllib.request.urlopen(f"http://127.0.0.1:{HTTP_PORT}{path}", timeout=3.0) as r:
         return r.status, r.read().decode("utf-8")
 
 
@@ -65,7 +98,7 @@ def http_post(path, payload, token=None):
     if token is not None:
         headers["X-Auth-Token"] = token
     req = urllib.request.Request(
-        f"http://127.0.0.1:8080{path}",
+        f"http://127.0.0.1:{HTTP_PORT}{path}",
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
     )
@@ -79,11 +112,15 @@ def http_post(path, payload, token=None):
 class TestNeuroSurgPlatform(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if is_port_open(9876) or is_port_open(8080):
-            raise RuntimeError("Port conflict: 9876 or 8080 already in use by pre-existing process")
+        global IPC_PORT, HTTP_PORT
+        IPC_PORT = alloc_free_port(int(os.environ.get("NEUROSURG_IPC_PORT", "9876")))
+        HTTP_PORT = alloc_free_port(int(os.environ.get("NEUROSURG_HTTP_PORT", "8080")))
 
         env = os.environ.copy()
         env["NEUROSURG_CONTROL_TOKEN"] = TEST_TOKEN
+        env["NEUROSURG_IPC_PORT"] = str(IPC_PORT)
+        env["NEUROSURG_HTTP_PORT"] = str(HTTP_PORT)
+
         cls.c_proc = subprocess.Popen(
             [C_EXE], cwd=BASE_DIR, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
@@ -103,13 +140,13 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         for _ in range(30):
             if cls.c_proc.poll() is not None:
                 raise RuntimeError("C engine exited prematurely during startup")
-            if is_port_open(9876):
+            if is_port_open(IPC_PORT):
                 t0 = ipc_send(["get_full_telemetry"])[0]
                 if t0.get("total_cycles", 0) >= 1:
                     break
             time.sleep(0.1)
         else:
-            raise RuntimeError("C engine did not become ready on 127.0.0.1:9876")
+            raise RuntimeError(f"C engine did not become ready on 127.0.0.1:{IPC_PORT}")
 
         cls.srv_proc = subprocess.Popen(
             ["py", SERVER_PY], cwd=BASE_DIR, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -117,7 +154,7 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         for _ in range(30):
             if cls.srv_proc.poll() is not None:
                 raise RuntimeError("HTTP server exited prematurely during startup")
-            if is_port_open(8080):
+            if is_port_open(HTTP_PORT):
                 try:
                     code, _ = http_get("/api/system_config")
                     if code == 200:
@@ -126,7 +163,7 @@ class TestNeuroSurgPlatform(unittest.TestCase):
                     pass
             time.sleep(0.1)
         else:
-            raise RuntimeError("HTTP server did not become ready on 127.0.0.1:8080")
+            raise RuntimeError(f"HTTP server did not become ready on 127.0.0.1:{HTTP_PORT}")
 
     @classmethod
     def tearDownClass(cls):
@@ -161,7 +198,7 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         # Partial TCP read + multiple commands in single packet + replay protection
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(3.0)
-        s.connect(("127.0.0.1", 9876))
+        s.connect(("127.0.0.1", IPC_PORT))
         try:
             half1 = f"AUTH {TEST_TOKEN[:10]}".encode("utf-8")
             half2 = f"{TEST_TOKEN[10:]}\nset_freq hz=1000 seq=5\nset_freq hz=1000 seq=3\n".encode("utf-8")

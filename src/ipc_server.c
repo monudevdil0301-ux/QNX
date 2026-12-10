@@ -53,6 +53,7 @@ bool rt_submit_command_int(int cmd_type, int int_val, const char *str_val);
 static volatile bool g_ipc_running = false;
 static pthread_t g_ipc_thread;
 static int g_server_fd = -1;
+static uint16_t g_ipc_port = IPC_SERVER_PORT;
 static atomic_int g_active_clients = 0;
 
 static char g_control_token[128] = {0};
@@ -596,7 +597,7 @@ static void* ipc_server_thread(void* arg) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
-    addr.sin_port = htons(IPC_SERVER_PORT);
+    addr.sin_port = htons(g_ipc_port);
 
     if (bind(g_server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ||
         listen(g_server_fd, 16) < 0) {
@@ -605,8 +606,8 @@ static void* ipc_server_thread(void* arg) {
         return NULL;
     }
 
-    printf("[IPC Server] 127.0.0.1:%d | Max Clients: %d | Control Auth: %s\n",
-           IPC_SERVER_PORT, IPC_MAX_CLIENTS, g_control_enabled ? "CONFIGURED" : "DISABLED (no NEUROSURG_CONTROL_TOKEN)");
+    printf("[IPC Server] 127.0.0.1:%u | Max Clients: %d | Control Auth: %s\n",
+           g_ipc_port, IPC_MAX_CLIENTS, g_control_enabled ? "CONFIGURED" : "DISABLED (no NEUROSURG_CONTROL_TOKEN)");
 
     while (g_ipc_running) {
         struct sockaddr_in client_addr;
@@ -648,6 +649,13 @@ static void* ipc_server_thread(void* arg) {
 }
 
 int start_ipc_server(void) {
+    const char *env_port = getenv("NEUROSURG_IPC_PORT");
+    if (env_port) {
+        long p = strtol(env_port, NULL, 10);
+        if (p >= 1024 && p <= 65535) {
+            g_ipc_port = (uint16_t)p;
+        }
+    }
     const char *env_tok = getenv("NEUROSURG_CONTROL_TOKEN");
     if (env_tok && strlen(env_tok) >= IPC_MIN_TOKEN_LEN && strlen(env_tok) < sizeof(g_control_token)) {
         snprintf(g_control_token, sizeof(g_control_token), "%s", env_tok);

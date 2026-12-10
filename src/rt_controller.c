@@ -254,6 +254,7 @@ static void drain_command_queue(uint64_t now_ns) {
                         g_trocar.max_rcm_error_mm,
                         g_last_valid_sensor_ts,
                         g_last_hal_rx_ok && hal_check_comm_health(now_ns),
+                        &g_rt_telemetry.ai,
                         now_ns, err, sizeof(err))) {
                     g_rt_telemetry.crtk_state = CRTK_STATE_DISABLED;
                     g_rt_telemetry.recovery_count++;

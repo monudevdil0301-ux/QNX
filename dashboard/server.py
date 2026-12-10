@@ -19,9 +19,9 @@ import urllib.parse
 from collections import deque
 
 HOST = "127.0.0.1"
-PORT = 8080
+PORT = int(os.environ.get("NEUROSURG_HTTP_PORT", "8080"))
 IPC_HOST = "127.0.0.1"
-IPC_PORT = 9876
+IPC_PORT = int(os.environ.get("NEUROSURG_IPC_PORT", "9876"))
 CONTROL_TOKEN = os.environ.get("NEUROSURG_CONTROL_TOKEN", "")
 CONTROL_ENABLED = len(CONTROL_TOKEN) >= 16
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))

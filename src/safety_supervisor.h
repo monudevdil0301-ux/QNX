@@ -81,6 +81,7 @@ bool safety_controlled_recovery(
     double max_rcm_err_mm,
     uint64_t sensor_ts_ns,
     bool hal_healthy,
+    const ai_perception_state_t *ai_state,
     uint64_t now_ns,
     char *err_buf,
     size_t err_len

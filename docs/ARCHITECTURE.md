@@ -1,7 +1,7 @@
-# NeuroSurg-RT 2.1: System Architecture
+# NeuroSurg-RT 2.4: System Architecture
 
 ## 1. Overview
-**NeuroSurg-RT** is a modular robotic safety and control **research and engineering validation platform** with a QNX SDP 8.0 target design and a Windows host development/testing workflow.
+**NeuroSurg-RT 2.4** is a modular robotic safety and control **research and engineering validation platform** with a QNX SDP 8.0 target design and a Windows host development/testing workflow.
 
 - **Measured on Windows Host:** Periodic control loop timing (`WINDOWS_HOST_BEST_EFFORT`), lock-free seqlock snapshots, safety supervisor state transitions, IPC/HTTP security enforcement, and child-process crash/recovery.
 - **Simulated:** 7-DOF Software Plant Model (`SIMULATED` joint dynamics, noise, communication delay, E-STOP braking, and fault injection).

@@ -126,25 +126,36 @@ static void test_safety_recovery_rejections_and_estop_confirm(void) {
     assert(sup.motion_authorized == false);
 
     /* 1. Rejected without ack */
-    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, now, err, sizeof(err)) == false);
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == false);
 
     /* 2. Acked, but rejected without physical E-STOP reset confirmation */
     assert(safety_acknowledge_fault(&sup, "test_op") == true);
-    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, now, err, sizeof(err)) == false);
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == false);
 
     /* 3. Confirm E-STOP reset, but torque fault still persists -> REJECTED */
     assert(safety_confirm_estop_reset(&sup, "test_op") == true);
-    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, now, err, sizeof(err)) == false);
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == false);
 
     /* 4. Clear torque fault, but stale sensor -> REJECTED */
     j.tau[0] = 0.0;
-    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now - 500000000ULL, true, now, err, sizeof(err)) == false);
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now - 500000000ULL, true, &ai, now, err, sizeof(err)) == false);
 
     /* 5. Fresh sensor, but HAL unhealthy -> REJECTED */
-    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, false, now, err, sizeof(err)) == false);
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, false, &ai, now, err, sizeof(err)) == false);
 
-    /* 6. All clear -> SUCCEEDS into SAFE_IDLE, motion_authorized stays FALSE */
-    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, now, err, sizeof(err)) == true);
+    /* 6. Active AI restricted-zone hazard -> REJECTED */
+    ai.restricted_zone_intrusion = true;
+    ai.confidence = 0.90;
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == false);
+    ai.restricted_zone_intrusion = false;
+
+    /* 7. Watchdog timeout active -> REJECTED */
+    sup.last_watchdog_kick_ns = now - 600000000ULL;
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == false);
+    safety_watchdog_kick(&sup, now);
+
+    /* 8. All clear -> SUCCEEDS into SAFE_IDLE, motion_authorized stays FALSE */
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == true);
     assert(sup.state == SAFETY_STATE_SAFE_IDLE);
     assert(sup.motion_authorized == false);
 }
@@ -184,6 +195,13 @@ static void* stress_reader_thread(void *arg) {
         if (state_table_get_latest(&g_stress_tbl, &e)) {
             if (fabs(e.cartesian.x - (double)e.tic_id) > 1e-6 ||
                 fabs(e.cartesian.y - ((double)e.tic_id * 2.0)) > 1e-6) {
+                atomic_fetch_add(&g_torn_reads, 1);
+            }
+        }
+        state_entry_t hist;
+        if (state_table_get_history(&g_stress_tbl, 3, &hist)) {
+            if (fabs(hist.cartesian.x - (double)hist.tic_id) > 1e-6 ||
+                fabs(hist.cartesian.y - ((double)hist.tic_id * 2.0)) > 1e-6) {
                 atomic_fetch_add(&g_torn_reads, 1);
             }
         }
@@ -230,6 +248,32 @@ static void test_multithreaded_exclusive_slot_stress(void) {
     atomic_store_explicit(&g_stress_done, true, memory_order_release);
     for (int i = 0; i < 4; i++) pthread_join(readers[i], NULL);
     assert(atomic_load(&g_torn_reads) == 0);
+
+    /* Historical state-table correctness: sequential, pinned-slot skipping, unavailable generations */
+    qnx_state_table_t htbl;
+    state_table_init(&htbl);
+    for (uint64_t k = 1; k <= 10; k++) {
+        state_entry_t e = { .tic_id = k, .cartesian = { .x = (double)k } };
+        assert(state_table_advance_entry(&htbl, &e) == true);
+    }
+    state_entry_t out;
+    assert(state_table_get_history(&htbl, 0, &out) == true && out.tic_id == 10);
+    assert(state_table_get_history(&htbl, 1, &out) == true && out.tic_id == 9);
+    assert(state_table_get_history(&htbl, 5, &out) == true && out.tic_id == 5);
+    assert(state_table_get_history(&htbl, 10, &out) == false); /* Generation 0 never published */
+    assert(state_table_get_history(&htbl, 64, &out) == false); /* Out of range */
+
+    /* Pin physical slot 11 so writer must skip it, then verify logical generation order */
+    uint32_t expected_free = 0;
+    assert(atomic_compare_exchange_strong(&htbl.entries[11].ctrl, &expected_free, 1u));
+    for (uint64_t k = 11; k <= 15; k++) {
+        state_entry_t e = { .tic_id = k, .cartesian = { .x = (double)k } };
+        assert(state_table_advance_entry(&htbl, &e) == true);
+    }
+    assert(state_table_get_history(&htbl, 0, &out) == true && out.tic_id == 15);
+    assert(state_table_get_history(&htbl, 2, &out) == true && out.tic_id == 13);
+    assert(state_table_get_history(&htbl, 4, &out) == true && out.tic_id == 11);
+    atomic_fetch_sub(&htbl.entries[11].ctrl, 1u);
 }
 
 int main(void) {

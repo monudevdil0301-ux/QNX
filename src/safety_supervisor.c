@@ -159,6 +159,7 @@ bool safety_controlled_recovery(
     double max_rcm_err_mm,
     uint64_t sensor_ts_ns,
     bool hal_healthy,
+    const ai_perception_state_t *ai_state,
     uint64_t now_ns,
     char *err_buf,
     size_t err_len
@@ -185,7 +186,19 @@ bool safety_controlled_recovery(
         return false;
     }
 
-    /* 4. Verify active physical fault conditions are cleared */
+    /* 4. Verify controller watchdog recovery */
+    if (now_ns > sup->last_watchdog_kick_ns && (now_ns - sup->last_watchdog_kick_ns) > WATCHDOG_TIMEOUT_NS) {
+        if (err_buf) snprintf(err_buf, err_len, "Recovery denied: controller watchdog timeout active");
+        return false;
+    }
+
+    /* 5. Verify AI hazard clearance */
+    if (ai_state && ai_state->restricted_zone_intrusion && ai_state->confidence >= 0.5) {
+        if (err_buf) snprintf(err_buf, err_len, "Recovery denied: active AI restricted-zone hazard");
+        return false;
+    }
+
+    /* 6. Verify active physical fault conditions are cleared */
     uint32_t fbit = FAULT_NONE;
     char freason[160] = {0};
     if (!check_physical_invariants(joints, pose, rcm_err_mm, max_rcm_err_mm, &fbit, freason, sizeof(freason))) {
@@ -193,7 +206,7 @@ bool safety_controlled_recovery(
         return false;
     }
 
-    /* 5. Clear latched faults into SAFE_IDLE; NEVER restore motion authorization automatically */
+    /* 7. Clear latched faults into SAFE_IDLE; NEVER restore motion authorization automatically */
     sup->estop_engaged = false;
     sup->estop_reset_confirmed = false;
     sup->fault_latched = false;
