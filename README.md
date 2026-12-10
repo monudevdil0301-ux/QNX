@@ -46,13 +46,16 @@ py tests/test_suite.py
 
 ### Run Platform & Engineering Monitor
 ```powershell
+# Configure a secure control token (>= 16 characters); if omitted, privileged control stays disabled (503)
+$env:NEUROSURG_CONTROL_TOKEN = "<your-16+-char-secret-token>"
+
 # Terminal 1 (from repo root)
 .\src\neurosurg_rt.exe
 
 # Terminal 2
 py .\dashboard\server.py
 ```
-Open `http://127.0.0.1:8080` in your browser. Default control token: `NSRT-DEV-9876-SECURE` (override via `NEUROSURG_CONTROL_TOKEN`).
+Open `http://127.0.0.1:8080` in your browser and enter your configured `NEUROSURG_CONTROL_TOKEN` under **11. System Configuration** to authorize control commands.
 
 ---
 

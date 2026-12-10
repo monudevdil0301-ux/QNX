@@ -67,7 +67,7 @@ typedef struct {
 } jitter_stats_t;
 
 typedef struct {
-    atomic_uint      seq; /* Per-slot seqlock: odd = write in progress, even = stable */
+    atomic_uint      readers; /* Active reader refcount for C11-safe disjoint slot access */
     uint64_t         tic_id;
     uint64_t         timestamp_ns;
     crtk_state_t     state;

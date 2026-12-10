@@ -192,7 +192,22 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         _, r_ovf = ipc_send([f"AUTH {TEST_TOKEN}", "chaos_queue_overflow"])
         self.assertGreaterEqual(r_ovf["rejected"], 10)
 
-        # Engage E-STOP, ack without confirm -> recovery must be denied
+        # 1. Active NaN fault persists -> recovery MUST be rejected even after ack_fault
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_invalid_sensor"])
+        time.sleep(0.1)
+        ipc_send([f"AUTH {TEST_TOKEN}", "ack_fault", "recover_safety"])
+        time.sleep(0.1)
+        t_persist = ipc_send(["get_full_telemetry"])[0]
+        self.assertTrue(t_persist["fault_latched"])
+
+        # Clear fault injector -> ack -> recover succeeds into SAFE_IDLE
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover", "ack_fault", "recover_safety"])
+        time.sleep(0.1)
+        t_cleared = ipc_send(["get_full_telemetry"])[0]
+        self.assertFalse(t_cleared["fault_latched"])
+        self.assertEqual(t_cleared["safety_state"], "SAFE_IDLE")
+
+        # 2. Engage E-STOP, ack without confirm -> recovery must be denied
         ipc_send([f"AUTH {TEST_TOKEN}", "estop", "ack_fault", "recover_safety"])
         time.sleep(0.1)
         t_still_fault = ipc_send(["get_full_telemetry"])[0]
@@ -208,9 +223,16 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         self.assertEqual(t_rec["safety_state"], "SAFE_IDLE")
 
     def test_07_http_backend_and_security(self):
-        code, body = http_get("/api/telemetry")
-        self.assertEqual(code, 200)
-        self.assertTrue(json.loads(body)["engine_connected"])
+        for ep in ["/api/telemetry", "/api/system_config", "/api/audit_logs", "/api/discover_hardware"]:
+            code, body = http_get(ep)
+            self.assertEqual(code, 200)
+            data = json.loads(body)
+            if ep == "/api/telemetry":
+                self.assertTrue(data["engine_connected"])
+
+        code_csv, csv_txt = http_get("/api/flight_recorder.csv")
+        self.assertEqual(code_csv, 200)
+        self.assertIn("timestamp,crtk_state,safety_state", csv_txt)
 
         st_unauth, _ = http_post("/api/command", {"cmd": "estop"}, token="BAD")
         self.assertEqual(st_unauth, 401)
@@ -229,6 +251,52 @@ class TestNeuroSurgPlatform(unittest.TestCase):
             "resmgr_attach", "resmgr_detach"
         ]:
             self.assertIn(sym, src)
+
+    def test_09_reliability_stale_watchdog_missing_corrupt(self):
+        # Missing & corrupt frames must never fabricate detections
+        for key in ["missing", "corrupt"]:
+            ipc_send([f"AUTH {TEST_TOKEN}", f"ai_frame name={key}"])
+            time.sleep(0.25)
+            t = ipc_send(["get_full_telemetry"])[0]
+            self.assertFalse(t["ai"]["detected"])
+            self.assertEqual(t["ai"]["confidence"], 0.0)
+        ipc_send([f"AUTH {TEST_TOKEN}", "ai_frame name=nominal"])
+
+        # Stale telemetry fault when motion authorized -> latches fault -> recover to SAFE_IDLE
+        ipc_send([f"AUTH {TEST_TOKEN}", "authorize_motion val=1", "chaos_stale_sensor"])
+        time.sleep(0.4)
+        t_stale = ipc_send(["get_full_telemetry"])[0]
+        self.assertTrue(t_stale["fault_latched"])
+        self.assertFalse(t_stale["motion_authorized"])
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover", "ack_fault", "recover_safety"])
+        time.sleep(0.1)
+        t_rec1 = ipc_send(["get_full_telemetry"])[0]
+        self.assertEqual(t_rec1["safety_state"], "SAFE_IDLE")
+        self.assertFalse(t_rec1["motion_authorized"])
+
+        # Watchdog fault when motion authorized -> latches fault -> recover to SAFE_IDLE
+        ipc_send([f"AUTH {TEST_TOKEN}", "authorize_motion val=1", "chaos_watchdog"])
+        time.sleep(0.65)
+        t_wd = ipc_send(["get_full_telemetry"])[0]
+        self.assertTrue(t_wd["fault_latched"])
+        self.assertFalse(t_wd["motion_authorized"])
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover", "ack_fault", "recover_safety"])
+        time.sleep(0.1)
+        t_rec2 = ipc_send(["get_full_telemetry"])[0]
+        self.assertEqual(t_rec2["safety_state"], "SAFE_IDLE")
+        self.assertFalse(t_rec2["motion_authorized"])
+
+        # Intentional AI termination -> TERMINATED -> restart with new PID
+        pid0 = ipc_send(["get_full_telemetry"])[0]["ai"]["pid"]
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_terminate_ai"])
+        time.sleep(0.2)
+        t_term = ipc_send(["get_full_telemetry"])[0]
+        self.assertEqual(t_term["ai"]["exit_reason"], "TERMINATED")
+        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover"])
+        time.sleep(0.4)
+        t_respawn = ipc_send(["get_full_telemetry"])[0]
+        self.assertTrue(t_respawn["ai"]["alive"])
+        self.assertNotEqual(t_respawn["ai"]["pid"], pid0)
 
 
 if __name__ == "__main__":
