@@ -150,6 +150,7 @@ typedef struct {
 
     double                rcm_err_mm;
     double                safety_margin_mm;
+    uint32_t              queue_pending;
     uint32_t              queue_dropped;
     float                 cpu_load_rt_domain;
     float                 cpu_load_ai_domain;

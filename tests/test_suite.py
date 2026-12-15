@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-NeuroSurg-RT 2.1 Automated Integration, Security, AI, Process Recovery & QNX Check Suite
+NeuroSurg-RT 2.5 Automated Integration, Security, AI, Process Recovery & QNX Check Suite
 """
 
 import atexit
@@ -165,10 +165,12 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         else:
             raise RuntimeError(f"C engine timeout on 127.0.0.1:{IPC_PORT}:\n" + _dump_logs("C_ENGINE", cls.c_proc, cls._c_log))
 
+        http_timeout_s = float(os.environ.get("NEUROSURG_HTTP_STARTUP_TIMEOUT", "5.0"))
+        srv_polls = max(1, int(http_timeout_s / 0.1))
         cls.srv_proc = subprocess.Popen(
             ["py", SERVER_PY], cwd=BASE_DIR, env=env, stdout=cls._srv_log, stderr=subprocess.STDOUT
         )
-        for _ in range(50):
+        for _ in range(srv_polls):
             if cls.srv_proc.poll() is not None:
                 raise RuntimeError("HTTP server exited prematurely:\n" + _dump_logs("HTTP_SERVER", cls.srv_proc, cls._srv_log))
             if is_port_open(HTTP_PORT):
@@ -292,23 +294,56 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         t_after = ipc_send(["get_full_telemetry"])[0]
         self.assertFalse(t_after["stress_active"])
 
+    def _wait_queue_drained(self, timeout_s=2.0):
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            t = ipc_send(["get_full_telemetry"])[0]
+            if t.get("queue_pending", 0) == 0:
+                return t
+            time.sleep(0.02)
+        self.fail("Command queue did not drain within timeout")
+
+    def _wait_cycles_advance(self, min_delta=2, timeout_s=2.0):
+        t0 = ipc_send(["get_full_telemetry"])[0]
+        target = t0.get("total_cycles", 0) + min_delta
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            t = ipc_send(["get_full_telemetry"])[0]
+            if t.get("total_cycles", 0) >= target:
+                return t
+            time.sleep(0.02)
+        self.fail("RT cycles did not advance within timeout")
+
     def test_06_fault_injection_recovery_and_estop_confirm(self):
         _, r_ovf = ipc_send([f"AUTH {TEST_TOKEN}", "chaos_queue_overflow"])
         self.assertGreaterEqual(r_ovf["rejected"], 10)
+        # Wait for queue drainage using observable queue_pending == 0 before next test
+        self._wait_queue_drained()
 
-        # 1. Active NaN fault persists -> recovery MUST be rejected even after ack_fault
-        ipc_send([f"AUTH {TEST_TOKEN}", "chaos_invalid_sensor"])
-        time.sleep(0.1)
+        # 1. Inject NaN sensor fault -> must be accepted and observed as fault_latched = True
+        _, r_nan = ipc_send([f"AUTH {TEST_TOKEN}", "chaos_invalid_sensor"])
+        self.assertEqual(r_nan["status"], "ok", f"chaos_invalid_sensor rejected: {r_nan}")
+        t_faulted = None
+        for _ in range(50):
+            t_cur = ipc_send(["get_full_telemetry"])[0]
+            if t_cur.get("fault_latched"):
+                t_faulted = t_cur
+                break
+            time.sleep(0.02)
+        self.assertIsNotNone(t_faulted, "Safety supervisor did not latch NaN sensor fault")
+
+        # Recovery MUST be rejected while invalid sensor condition persists
         ipc_send([f"AUTH {TEST_TOKEN}", "ack_fault", "recover_safety"])
-        time.sleep(0.1)
+        self._wait_queue_drained()
         t_persist = ipc_send(["get_full_telemetry"])[0]
-        self.assertTrue(t_persist["fault_latched"])
+        self.assertTrue(t_persist["fault_latched"], f"Recovery should be rejected while NaN persists: {t_persist}")
 
-        # Clear fault injector, wait for fresh valid sensor read, then ack -> recover
+        # Clear fault injector, wait for fresh valid sensor cycles, then ack -> recover succeeds
         ipc_send([f"AUTH {TEST_TOKEN}", "chaos_recover"])
-        time.sleep(0.05)
+        self._wait_queue_drained()
+        self._wait_cycles_advance(min_delta=2)
         ipc_send([f"AUTH {TEST_TOKEN}", "ack_fault", "recover_safety"])
-        time.sleep(0.05)
+        self._wait_queue_drained()
         t_cleared = ipc_send(["get_full_telemetry"])[0]
         self.assertFalse(t_cleared["fault_latched"], f"Expected cleared fault, got: {t_cleared}")
         self.assertEqual(t_cleared["safety_state"], "SAFE_IDLE")

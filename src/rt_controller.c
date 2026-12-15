@@ -170,6 +170,12 @@ void set_surgical_mode(int mode) {
     rt_enqueue_command(CMD_SET_MODE, 0, 0, 0, 0, mode, NULL);
 }
 
+uint32_t rt_get_queue_pending_count(void) {
+    unsigned int head = atomic_load_explicit(&g_ring_head, memory_order_acquire);
+    unsigned int tail = atomic_load_explicit(&g_ring_tail, memory_order_acquire);
+    return (tail >= head) ? (tail - head) : (CMD_QUEUE_CAPACITY - head + tail);
+}
+
 uint32_t rt_get_queue_overflow_count(void) {
     return atomic_load_explicit(&g_cmd_dropped_overflow, memory_order_relaxed);
 }
@@ -496,6 +502,7 @@ void rt_step(double expected_us, double actual_interval_us) {
         g_rt_telemetry.jitter.max_exec_time_us = exec_us;
     }
 
+    g_rt_telemetry.queue_pending = rt_get_queue_pending_count();
     g_rt_telemetry.queue_dropped = rt_get_queue_overflow_count();
     int stress_pid = 0;
     g_rt_telemetry.stress_active = chaos_is_stress_active(&stress_pid);

@@ -140,24 +140,24 @@ bool trigger_chaos_recover(void) {
     return ai_recover_worker();
 }
 
-void trigger_chaos_invalid_telemetry(void) {
-    rt_submit_command_int(11 /* CMD_INJECT_NAN */, 1, NULL);
+bool trigger_chaos_invalid_telemetry(void) {
+    return rt_submit_command_int(11 /* CMD_INJECT_NAN */, 1, NULL);
 }
 
-void trigger_chaos_stale_sensor(void) {
-    rt_submit_command_int(12 /* CMD_INJECT_STALE */, 1, NULL);
+bool trigger_chaos_stale_sensor(void) {
+    return rt_submit_command_int(12 /* CMD_INJECT_STALE */, 1, NULL);
 }
 
-void trigger_chaos_comm_timeout(void) {
-    rt_submit_command_int(13 /* CMD_INJECT_COMM_TIMEOUT */, 1, NULL);
+bool trigger_chaos_comm_timeout(void) {
+    return rt_submit_command_int(13 /* CMD_INJECT_COMM_TIMEOUT */, 1, NULL);
 }
 
-void trigger_chaos_watchdog_timeout(void) {
-    rt_submit_command_int(14 /* CMD_INJECT_WATCHDOG */, 1, NULL);
+bool trigger_chaos_watchdog_timeout(void) {
+    return rt_submit_command_int(14 /* CMD_INJECT_WATCHDOG */, 1, NULL);
 }
 
-void trigger_chaos_deadline_violation(void) {
-    rt_submit_command_int(15 /* CMD_INJECT_DEADLINE */, 1, NULL);
+bool trigger_chaos_deadline_violation(void) {
+    return rt_submit_command_int(15 /* CMD_INJECT_DEADLINE */, 1, NULL);
 }
 
 int trigger_chaos_queue_overflow(void) {

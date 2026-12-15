@@ -38,11 +38,11 @@ bool trigger_chaos_spontaneous_ai_crash(void);
 bool trigger_chaos_cpu_stress(double duration_sec);
 void stop_chaos_cpu_stress(void);
 bool trigger_chaos_recover(void);
-void trigger_chaos_invalid_telemetry(void);
-void trigger_chaos_stale_sensor(void);
-void trigger_chaos_comm_timeout(void);
-void trigger_chaos_watchdog_timeout(void);
-void trigger_chaos_deadline_violation(void);
+bool trigger_chaos_invalid_telemetry(void);
+bool trigger_chaos_stale_sensor(void);
+bool trigger_chaos_comm_timeout(void);
+bool trigger_chaos_watchdog_timeout(void);
+bool trigger_chaos_deadline_violation(void);
 int  trigger_chaos_queue_overflow(void);
 bool ai_set_test_frame(const char *frame_key);
 bool set_cartesian_target(double x, double y, double z);
@@ -238,7 +238,7 @@ static void process_command_line(int client_fd, client_session_t *sess, const ch
             "\"velocity\":%.2f,\"force\":%.2f,\"rcm_err\":%.3f,"
             "\"jitter_us\":%.2f,\"max_jitter_us\":%.2f,\"exec_time_us\":%.2f,\"max_exec_us\":%.2f,"
             "\"freq_hz\":%u,\"timing_mode\":\"%s\","
-            "\"total_cycles\":%llu,\"missed_deadlines\":%u,\"queue_dropped\":%u,"
+            "\"total_cycles\":%llu,\"missed_deadlines\":%u,\"queue_pending\":%u,\"queue_dropped\":%u,"
             "\"stress_active\":%s,\"stress_pid\":%d,"
             "\"ai\":{"
               "\"alive\":%s,\"pid\":%d,\"heartbeat_age_ms\":%u,\"frames\":%u,"
@@ -278,6 +278,7 @@ static void process_command_line(int client_fd, client_session_t *sess, const ch
             snap.jitter.target_freq_hz, snap.jitter.timing_mode,
             (unsigned long long)snap.jitter.total_cycles,
             snap.jitter.missed_deadlines,
+            snap.queue_pending,
             snap.queue_dropped,
             snap.stress_active ? "true" : "false",
             snap.stress_pid,
@@ -479,29 +480,29 @@ static void process_command_line(int client_fd, client_session_t *sess, const ch
         send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"stress_stopped\"}\n");
     }
     else if (strcmp(rx_buf, "chaos_invalid_sensor") == 0) {
-        trigger_chaos_invalid_telemetry();
-        audit_log_event("CHAOS", "operator", "Injected NaN sensor reading");
-        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"invalid_sensor\"}\n");
+        bool ok = trigger_chaos_invalid_telemetry();
+        audit_log_event("CHAOS", "operator", ok ? "Injected NaN sensor reading" : "Rejected NaN injection (queue full)");
+        send_json(client_fd, ok ? "{\"status\":\"ok\",\"chaos\":\"invalid_sensor\"}\n" : "{\"status\":\"error\",\"code\":503,\"msg\":\"Command queue full\"}\n");
     }
     else if (strcmp(rx_buf, "chaos_stale_sensor") == 0) {
-        trigger_chaos_stale_sensor();
-        audit_log_event("CHAOS", "operator", "Injected stale sensor timestamp");
-        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"stale_sensor\"}\n");
+        bool ok = trigger_chaos_stale_sensor();
+        audit_log_event("CHAOS", "operator", ok ? "Injected stale sensor timestamp" : "Rejected stale injection (queue full)");
+        send_json(client_fd, ok ? "{\"status\":\"ok\",\"chaos\":\"stale_sensor\"}\n" : "{\"status\":\"error\",\"code\":503,\"msg\":\"Command queue full\"}\n");
     }
     else if (strcmp(rx_buf, "chaos_comm_timeout") == 0) {
-        trigger_chaos_comm_timeout();
-        audit_log_event("CHAOS", "operator", "Injected HAL comm timeout");
-        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"comm_timeout\"}\n");
+        bool ok = trigger_chaos_comm_timeout();
+        audit_log_event("CHAOS", "operator", ok ? "Injected HAL comm timeout" : "Rejected comm timeout injection (queue full)");
+        send_json(client_fd, ok ? "{\"status\":\"ok\",\"chaos\":\"comm_timeout\"}\n" : "{\"status\":\"error\",\"code\":503,\"msg\":\"Command queue full\"}\n");
     }
     else if (strcmp(rx_buf, "chaos_watchdog") == 0) {
-        trigger_chaos_watchdog_timeout();
-        audit_log_event("CHAOS", "operator", "Injected watchdog timeout");
-        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"watchdog\"}\n");
+        bool ok = trigger_chaos_watchdog_timeout();
+        audit_log_event("CHAOS", "operator", ok ? "Injected watchdog timeout" : "Rejected watchdog injection (queue full)");
+        send_json(client_fd, ok ? "{\"status\":\"ok\",\"chaos\":\"watchdog\"}\n" : "{\"status\":\"error\",\"code\":503,\"msg\":\"Command queue full\"}\n");
     }
     else if (strcmp(rx_buf, "chaos_deadline") == 0) {
-        trigger_chaos_deadline_violation();
-        audit_log_event("CHAOS", "operator", "Injected deadline overrun");
-        send_json(client_fd, "{\"status\":\"ok\",\"chaos\":\"deadline\"}\n");
+        bool ok = trigger_chaos_deadline_violation();
+        audit_log_event("CHAOS", "operator", ok ? "Injected deadline overrun" : "Rejected deadline injection (queue full)");
+        send_json(client_fd, ok ? "{\"status\":\"ok\",\"chaos\":\"deadline\"}\n" : "{\"status\":\"error\",\"code\":503,\"msg\":\"Command queue full\"}\n");
     }
     else if (strcmp(rx_buf, "chaos_queue_overflow") == 0) {
         int dropped = trigger_chaos_queue_overflow();

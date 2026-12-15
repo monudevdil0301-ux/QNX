@@ -282,21 +282,29 @@ static void test_multithreaded_exclusive_slot_stress(void) {
     assert(state_table_get_history(&htbl, 10, &out) == false); /* Generation 0 never published */
     assert(state_table_get_history(&htbl, 64, &out) == false); /* Out of range */
 
-    /* Pin physical slot 11 so writer must skip it, then verify logical generation order */
+    /* Advance k=11 so slot 11 holds tic_id=11, then pin slot 11 across >64 rapid
+     * publications (full wrap-around): writer must skip slot 11 and NEVER corrupt it */
+    state_entry_t e11 = { .tic_id = 11, .cartesian = { .x = 11.0 } };
+    assert(state_table_advance_entry(&htbl, &e11) == true);
     uint32_t expected_free = 0;
     assert(atomic_compare_exchange_strong(&htbl.entries[11].ctrl, &expected_free, 1u));
-    for (uint64_t k = 11; k <= 15; k++) {
+    for (uint64_t k = 12; k <= 90; k++) {
         state_entry_t e = { .tic_id = k, .cartesian = { .x = (double)k } };
         assert(state_table_advance_entry(&htbl, &e) == true);
     }
-    assert(state_table_get_history(&htbl, 0, &out) == true && out.tic_id == 15);
-    assert(state_table_get_history(&htbl, 2, &out) == true && out.tic_id == 13);
-    assert(state_table_get_history(&htbl, 4, &out) == true && out.tic_id == 11);
+    /* Slot 11 must still hold generation 11 / tic_id 11 untouched */
+    assert(htbl.entries[11].tic_id == 11);
+    assert(fabs(htbl.entries[11].cartesian.x - 11.0) < 1e-9);
     atomic_fetch_sub(&htbl.entries[11].ctrl, 1u);
+
+    /* Recent sequential history still matches logical generations after wrap-around */
+    assert(state_table_get_history(&htbl, 0, &out) == true && out.tic_id == 90);
+    assert(state_table_get_history(&htbl, 2, &out) == true && out.tic_id == 88);
+    assert(state_table_get_history(&htbl, 10, &out) == true && out.tic_id == 80);
 }
 
 int main(void) {
-    printf("=== NeuroSurg-RT 2.3 C Core & Exclusive Slot Stress Tests ===\n");
+    printf("=== NeuroSurg-RT 2.5 C Core & Exclusive Slot Stress Tests ===\n");
     RUN_TEST(test_kinematics_fk_ik_roundtrip);
     RUN_TEST(test_kinematics_singularity_and_invalid);
     RUN_TEST(test_safety_filters_step_clipping);
