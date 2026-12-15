@@ -242,6 +242,7 @@ static void process_command_line(int client_fd, client_session_t *sess, const ch
             "\"stress_active\":%s,\"stress_pid\":%d,"
             "\"ai\":{"
               "\"alive\":%s,\"pid\":%d,\"heartbeat_age_ms\":%u,\"frames\":%u,"
+              "\"perception_valid\":%s,\"status_kind\":\"%s\","
               "\"detected\":%s,\"x_mm\":%.2f,\"y_mm\":%.2f,\"confidence\":%.3f,"
               "\"confidence_is_heuristic\":%s,\"model_name\":\"%s\","
               "\"intrusion\":%s,\"dist_mm\":%.2f,\"exit_reason\":\"%s\",\"source\":\"%s\",\"event\":\"%s\""
@@ -284,6 +285,8 @@ static void process_command_line(int client_fd, client_session_t *sess, const ch
             snap.ai.worker_pid,
             snap.ai.heartbeat_age_ms,
             snap.ai.frames_processed,
+            snap.ai.perception_valid ? "true" : "false",
+            snap.ai.status_kind,
             snap.ai.object_detected ? "true" : "false",
             json_safe_d(snap.ai.detected_x_mm), json_safe_d(snap.ai.detected_y_mm),
             json_safe_d(snap.ai.confidence),

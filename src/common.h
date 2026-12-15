@@ -91,6 +91,9 @@ typedef struct {
     bool     worker_alive;
     int      worker_pid;
     uint64_t last_frame_ts_ns;
+    uint64_t last_valid_ts_ns;
+    bool     perception_valid;
+    char     status_kind[24];  /* "VALID", "MISSING", "CORRUPT", "STALE", "INIT" */
     uint32_t heartbeat_age_ms;
     uint32_t frames_processed;
     bool     object_detected;

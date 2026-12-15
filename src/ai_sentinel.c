@@ -235,9 +235,15 @@ bool ai_trigger_worker_crash(void) {
 
 static void process_ai_json_line(const char *line) {
     if (!line || line[0] != '{') return;
-    g_local_ai.last_frame_ts_ns = neurosurg_monotonic_ns();
+    uint64_t now = neurosurg_monotonic_ns();
+    g_local_ai.last_frame_ts_ns = now;
     g_local_ai.heartbeat_age_ms = 0;
     g_local_ai.frames_processed++;
+    g_local_ai.perception_valid = parse_json_bool(line, "perception_valid", false);
+    if (g_local_ai.perception_valid) {
+        g_local_ai.last_valid_ts_ns = now;
+    }
+    parse_json_string(line, "status_kind", g_local_ai.status_kind, sizeof(g_local_ai.status_kind));
     g_local_ai.object_detected = parse_json_bool(line, "object_detected", false);
     g_local_ai.confidence = parse_json_double(line, "confidence", 0.0);
     g_local_ai.confidence_is_heuristic = parse_json_bool(line, "confidence_is_heuristic", true);
@@ -341,6 +347,10 @@ void* ai_sentinel_thread(void* arg) {
             if (now > g_local_ai.last_frame_ts_ns) {
                 g_local_ai.heartbeat_age_ms = (uint32_t)((now - g_local_ai.last_frame_ts_ns) / 1000000ULL);
             }
+        }
+        if (!g_local_ai.worker_alive || g_local_ai.heartbeat_age_ms > 1000) {
+            g_local_ai.perception_valid = false;
+            snprintf(g_local_ai.status_kind, sizeof(g_local_ai.status_kind), "STALE");
         }
         ai_mailbox_publish(&g_local_ai);
         usleep(20000);

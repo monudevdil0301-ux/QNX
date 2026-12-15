@@ -154,6 +154,20 @@ static void test_safety_recovery_rejections_and_estop_confirm(void) {
     assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == false);
     safety_watchdog_kick(&sup, now);
 
+    /* 7b. AI fault latched: missing/stale AI perception cannot clear AI hazard */
+    safety_latch_fault(&sup, FAULT_AI_HAZARD_INTRUSION, "AI hazard test");
+    safety_acknowledge_fault(&sup, "test_op");
+    ai.worker_alive = true;
+    ai.perception_valid = false; /* MISSING/CORRUPT */
+    ai.last_valid_ts_ns = now;
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == false);
+
+    ai.perception_valid = true;
+    ai.last_valid_ts_ns = now - 2000000000ULL; /* STALE > 1000ms */
+    assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == false);
+
+    ai.last_valid_ts_ns = now; /* FRESH & VALID */
+
     /* 8. All clear -> SUCCEEDS into SAFE_IDLE, motion_authorized stays FALSE */
     assert(safety_controlled_recovery(&sup, &j, &p, 0.0, 3.0, now, true, &ai, now, err, sizeof(err)) == true);
     assert(sup.state == SAFETY_STATE_SAFE_IDLE);
@@ -204,6 +218,11 @@ static void* stress_reader_thread(void *arg) {
                 fabs(hist.cartesian.y - ((double)hist.tic_id * 2.0)) > 1e-6) {
                 atomic_fetch_add(&g_torn_reads, 1);
             }
+        }
+        /* Pin physical slot 5 briefly during rapid publication to test writer skipping */
+        uint32_t c5 = 0;
+        if (atomic_compare_exchange_strong(&g_stress_tbl.entries[5].ctrl, &c5, 1u)) {
+            atomic_fetch_sub(&g_stress_tbl.entries[5].ctrl, 1u);
         }
         system_telemetry_t snap;
         if (telemetry_snapshot_read(&snap)) {

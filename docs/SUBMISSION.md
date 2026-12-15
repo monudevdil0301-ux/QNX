@@ -1,4 +1,4 @@
-# NeuroSurg-RT 2.1 — Project Summary
+# NeuroSurg-RT 2.5 — Project Summary
 
 ## Overview
 **NeuroSurg-RT** is a real-time robotic safety and control research platform designed for QNX SDP 8.0 portability and validated on a Windows host environment.

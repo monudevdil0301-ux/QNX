@@ -249,11 +249,11 @@ class NeuroSurgHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def run_server():
-    print("==================================================")
-    print(f" NeuroSurg-RT Engineering Monitor: http://{HOST}:{PORT}")
-    print(f" IPC Bridge (Authenticated): {IPC_HOST}:{IPC_PORT}")
-    print(" Mode: Research & Engineering Validation (Non-Clinical)")
-    print("==================================================")
+    print("==================================================", flush=True)
+    print(f" NeuroSurg-RT Engineering Monitor: http://{HOST}:{PORT}", flush=True)
+    print(f" IPC Bridge (Authenticated): {IPC_HOST}:{IPC_PORT}", flush=True)
+    print(" Mode: Research & Engineering Validation (Non-Clinical)", flush=True)
+    print("==================================================", flush=True)
 
     class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         daemon_threads = True

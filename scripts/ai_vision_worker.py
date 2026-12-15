@@ -135,6 +135,8 @@ def analyze_image_frame(image_path, detector, tracker, source_label=None):
         return {
             "ts_ns": ts_ns,
             "pid": os.getpid(),
+            "perception_valid": False,
+            "status_kind": "MISSING",
             "object_detected": False,
             "confidence": 0.0,
             "confidence_is_heuristic": detector.is_heuristic,
@@ -148,11 +150,15 @@ def analyze_image_frame(image_path, detector, tracker, source_label=None):
 
     try:
         arr = np.asarray(Image.open(image_path).convert("RGB"), dtype=np.float32)
+        if float(np.max(arr)) <= 0.0:
+            raise ValueError("Blank/zero-signal frame")
     except Exception as e:
         tracker.update(None)
         return {
             "ts_ns": ts_ns,
             "pid": os.getpid(),
+            "perception_valid": False,
+            "status_kind": "CORRUPT",
             "object_detected": False,
             "confidence": 0.0,
             "confidence_is_heuristic": detector.is_heuristic,
@@ -170,6 +176,8 @@ def analyze_image_frame(image_path, detector, tracker, source_label=None):
         return {
             "ts_ns": ts_ns,
             "pid": os.getpid(),
+            "perception_valid": True,
+            "status_kind": "VALID",
             "object_detected": False,
             "confidence": 0.0,
             "confidence_is_heuristic": det["confidence_is_heuristic"],
@@ -194,6 +202,8 @@ def analyze_image_frame(image_path, detector, tracker, source_label=None):
     return {
         "ts_ns": ts_ns,
         "pid": os.getpid(),
+        "perception_valid": True,
+        "status_kind": "VALID",
         "object_detected": True,
         "confidence": det["confidence"],
         "confidence_is_heuristic": det["confidence_is_heuristic"],

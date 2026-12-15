@@ -192,7 +192,23 @@ bool safety_controlled_recovery(
         return false;
     }
 
-    /* 5. Verify AI hazard clearance */
+    /* 5. Verify AI hazard clearance & AI freshness when clearing an AI fault */
+    if (sup->latched_fault_mask & (FAULT_AI_HAZARD_INTRUSION | FAULT_AI_WORKER_UNAVAILABLE)) {
+        if (!ai_state || !ai_state->worker_alive) {
+            if (err_buf) snprintf(err_buf, err_len, "Recovery denied: AI worker unavailable; cannot clear AI fault");
+            return false;
+        }
+        if (!ai_state->perception_valid) {
+            if (err_buf) snprintf(err_buf, err_len, "Recovery denied: AI perception %s; missing/corrupt input cannot clear AI hazard",
+                                  ai_state->status_kind[0] ? ai_state->status_kind : "INVALID");
+            return false;
+        }
+        if (ai_state->last_valid_ts_ns == 0 ||
+            (now_ns > ai_state->last_valid_ts_ns && (now_ns - ai_state->last_valid_ts_ns) > 1000000000ULL)) {
+            if (err_buf) snprintf(err_buf, err_len, "Recovery denied: AI perception is stale (>1000ms)");
+            return false;
+        }
+    }
     if (ai_state && ai_state->restricted_zone_intrusion && ai_state->confidence >= 0.5) {
         if (err_buf) snprintf(err_buf, err_len, "Recovery denied: active AI restricted-zone hazard");
         return false;

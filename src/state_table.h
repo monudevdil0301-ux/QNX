@@ -7,6 +7,9 @@
  * - Writers reserve a FREE slot atomically via CAS(0 -> SLOT_WRITING).
  * - If all non-published slots are currently reserved by readers/writers,
  *   publication drops that update rather than blocking the RT path.
+ * - state_table_get_history() provides a linearizable point-in-time snapshot
+ *   of generation (cur_gen - tics_ago), validated before and after copying,
+ *   and returns false if unavailable or overwritten.
  */
 
 #ifndef NEUROSURG_STATE_TABLE_H

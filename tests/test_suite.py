@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -115,16 +116,24 @@ class TestNeuroSurgPlatform(unittest.TestCase):
         global IPC_PORT, HTTP_PORT
         IPC_PORT = alloc_free_port(int(os.environ.get("NEUROSURG_IPC_PORT", "9876")))
         HTTP_PORT = alloc_free_port(int(os.environ.get("NEUROSURG_HTTP_PORT", "8080")))
+        print(f"[Test Harness] Selected IPC_PORT={IPC_PORT}, HTTP_PORT={HTTP_PORT}", flush=True)
 
         env = os.environ.copy()
         env["NEUROSURG_CONTROL_TOKEN"] = TEST_TOKEN
         env["NEUROSURG_IPC_PORT"] = str(IPC_PORT)
         env["NEUROSURG_HTTP_PORT"] = str(HTTP_PORT)
 
+        cls._c_log = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+        cls._srv_log = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
         cls.c_proc = subprocess.Popen(
-            [C_EXE], cwd=BASE_DIR, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            [C_EXE], cwd=BASE_DIR, env=env, stdout=cls._c_log, stderr=subprocess.STDOUT
         )
         cls.srv_proc = None
+
+        def _dump_logs(label, proc, fh):
+            rc = proc.poll() if proc else "not-started"
+            fh.seek(0)
+            return f"[{label} exit_code={rc}]\n{fh.read()}"
 
         def _cleanup():
             for p in (cls.srv_proc, cls.c_proc):
@@ -134,36 +143,46 @@ class TestNeuroSurgPlatform(unittest.TestCase):
                         p.wait(timeout=3)
                     except Exception:
                         p.kill()
+            for fh in (cls._srv_log, cls._c_log):
+                try:
+                    fh.close()
+                except Exception:
+                    pass
         atexit.register(_cleanup)
 
         # Wait for C engine port & first RT cycle
-        for _ in range(30):
+        for _ in range(40):
             if cls.c_proc.poll() is not None:
-                raise RuntimeError("C engine exited prematurely during startup")
+                raise RuntimeError("C engine exited prematurely:\n" + _dump_logs("C_ENGINE", cls.c_proc, cls._c_log))
             if is_port_open(IPC_PORT):
-                t0 = ipc_send(["get_full_telemetry"])[0]
-                if t0.get("total_cycles", 0) >= 1:
-                    break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError(f"C engine did not become ready on 127.0.0.1:{IPC_PORT}")
-
-        cls.srv_proc = subprocess.Popen(
-            ["py", SERVER_PY], cwd=BASE_DIR, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        for _ in range(30):
-            if cls.srv_proc.poll() is not None:
-                raise RuntimeError("HTTP server exited prematurely during startup")
-            if is_port_open(HTTP_PORT):
                 try:
-                    code, _ = http_get("/api/system_config")
-                    if code == 200:
+                    t0 = ipc_send(["get_full_telemetry"])[0]
+                    if t0.get("total_cycles", 0) >= 1:
                         break
                 except Exception:
                     pass
             time.sleep(0.1)
         else:
-            raise RuntimeError(f"HTTP server did not become ready on 127.0.0.1:{HTTP_PORT}")
+            raise RuntimeError(f"C engine timeout on 127.0.0.1:{IPC_PORT}:\n" + _dump_logs("C_ENGINE", cls.c_proc, cls._c_log))
+
+        cls.srv_proc = subprocess.Popen(
+            ["py", SERVER_PY], cwd=BASE_DIR, env=env, stdout=cls._srv_log, stderr=subprocess.STDOUT
+        )
+        for _ in range(50):
+            if cls.srv_proc.poll() is not None:
+                raise RuntimeError("HTTP server exited prematurely:\n" + _dump_logs("HTTP_SERVER", cls.srv_proc, cls._srv_log))
+            if is_port_open(HTTP_PORT):
+                try:
+                    code, cfg_body = http_get("/api/system_config")
+                    if code == 200:
+                        cfg = json.loads(cfg_body)
+                        if str(IPC_PORT) in cfg.get("ipc_binding", "") and str(HTTP_PORT) in cfg.get("http_binding", ""):
+                            break
+                except Exception:
+                    pass
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(f"HTTP server timeout on 127.0.0.1:{HTTP_PORT}:\n" + _dump_logs("HTTP_SERVER", cls.srv_proc, cls._srv_log))
 
     @classmethod
     def tearDownClass(cls):

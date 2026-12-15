@@ -148,8 +148,11 @@ bool state_table_get_history(const qnx_state_table_t *table_const, uint32_t tics
                         out_entry->joints       = slot->joints;
                         out_entry->jitter_us    = slot->jitter_us;
                         out_entry->exec_time_us = slot->exec_time_us;
+                        /* Revalidate generation identity after copy before releasing */
+                        bool ok = (slot->gen == expected_gen);
                         atomic_fetch_sub_explicit(&slot->ctrl, 1, memory_order_release);
-                        return true;
+                        if (ok) return true;
+                        break;
                     }
                     atomic_fetch_sub_explicit(&slot->ctrl, 1, memory_order_release);
                     break;

@@ -1,4 +1,4 @@
-# NeuroSurg-RT 2.1 — Research & Engineering Validation Brief
+# NeuroSurg-RT 2.5 — Research & Engineering Validation Brief
 
 **NeuroSurg-RT** is an open research and engineering validation platform for studying deterministic robotic control loops, independent safety supervision, process-isolated perception, and QNX SDP 8.0 portability.
 

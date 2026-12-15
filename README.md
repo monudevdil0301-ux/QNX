@@ -1,6 +1,6 @@
-# NeuroSurg-RT 2.4: Surgical Robotics Safety & Control Research Platform
+# NeuroSurg-RT 2.5: Surgical Robotics Safety & Control Research Platform
 
-**NeuroSurg-RT 2.4** is a modular, real-time robotic safety and control **research and engineering validation platform** designed with a QNX SDP 8.0 target architecture and a Windows host development/testing workflow.
+**NeuroSurg-RT 2.5** is a modular, real-time robotic safety and control **research and engineering validation platform** designed with a QNX SDP 8.0 target architecture and a Windows host development/testing workflow.
 
 > **Research Notice:** NeuroSurg-RT is **not certified for clinical use** (no IEC 62304, ISO 14971, SIL-3, or regulatory approval is claimed). The system defaults to a **non-actuating research mode** (`CRTK_STATE_DISABLED`, `motion_authorized = false`).
 
