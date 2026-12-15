@@ -1,6 +1,6 @@
 /**
  * @file test_c_core.c
- * @brief Automated C Unit & Multithreaded Stress Tests for NeuroSurg-RT 2.1.
+ * @brief Automated C Unit & Multithreaded Stress Tests for NeuroSurg-RT 2.5.
  */
 
 #include <stdio.h>

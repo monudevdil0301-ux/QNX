@@ -6,7 +6,7 @@
 ## Capability Classification
 - **Host-Tested (Windows):**
   - Independent Safety Supervisor (E-STOP, fault latching, explicit acknowledgement, physical E-STOP reset confirmation, controlled recovery, joint/velocity/torque/workspace limits, watchdog, stale telemetry detection).
-  - C11 seqlock telemetry snapshots and lock-free bounded command ring buffer (zero mutexes in control cycle).
+  - C11 exclusive-slot reservation telemetry snapshots and lock-free bounded command ring buffer (zero mutexes in control cycle).
   - True geometric RCM perpendicular deviation, singularity handling, and FK/IK roundtrip validation.
   - Isolated AI perception worker (`scripts/ai_vision_worker.py`) using a modular `DetectorModel` interface with `BASELINE_RGB_SEGMENTATION_V1` (labelled heuristic confidence), video-frame sequence support, and temporal tracking.
   - Real child-process supervision (`chaos_terminate_ai`, `chaos_crash_ai`, separate `cpu_stress_worker.py` process).

@@ -1,68 +1,55 @@
-# Architectural Synthesis: Learning from dVRK, cisst, Raven-II & ros2_control
+# NeuroSurg-RT 2.5: Surgical Robotics Design Influences
 
-To engineer **NeuroSurg-RT** to gold-standard medical robotic specifications, we synthesized the architectural patterns of the four leading open-source surgical and deterministic robotics repositories:
+**NeuroSurg-RT 2.5** synthesizes architectural patterns from four open-source surgical and real-time robotics frameworks (`cisst`/dVRK, Raven-II, and `ros2_control`). This document separates **published third-party architecture patterns**, **theoretical QNX SDP 8.0 target design goals**, and **NeuroSurg-RT 2.5 Windows-host measurements**.
+
+> **Benchmark & Verification Notice:** NeuroSurg-RT 2.5 has **not** been compiled with `qcc` or benchmarked on a live QNX SDP 8.0 target, nor has it been benchmarked side-by-side against dVRK, Raven-II, or `ros2_control` on identical hardware. No deterministic sub-15 µs QNX jitter figure is claimed as a measured result.
 
 ---
 
 ## 1. JHU-CISST (`jhu-cisst/cisst`)
-### Core Pattern: `mtsStateTable` (Lock-Free State History)
-* **What `cisst` does:** In `cisstMultiTask`, periodic components (like `mtsTaskPeriodic`) do not lock mutexes when sharing high-frequency kinematic state with non-real-time threads (GUIs, loggers, or ROS bridges). Instead, it uses **`mtsStateTable`**: an internal circular history buffer updated at every time tic.
-* **How NeuroSurg-RT incorporates it on QNX 8.0:**
-  * We implement a native `qnx_state_table_t` lock-free circular ring buffer with atomic head/tail indices.
-  * The 1,000 Hz real-time thread commits kinematics (`x, y, z, q1..q6, tau`) at each microsecond tick with **zero lock contention** (`atomic_store`).
-  * The custom QNX Resource Manager (`/dev/safe_actuator`) and web dashboard read historical snapshots directly without ever blocking the hard real-time loop.
+### Architectural Pattern: Lock-Free State History (`mtsStateTable`)
+* **Published Third-Party Pattern:** In `cisstMultiTask`, periodic components (`mtsTaskPeriodic`) avoid mutexes when sharing kinematic state with non-real-time threads (GUIs, loggers, bridges) by publishing into a circular history table (`mtsStateTable`).
+* **NeuroSurg-RT 2.5 Implementation (`src/state_table.c`):**
+  * Implements a 64-slot `qnx_state_table_t` circular history ring using a **C11 Exclusive-Slot Reservation Protocol** (`FREE = 0`, `SLOT_WRITING_BIT = 0x80000000u`, or active reader count `1..0x7FFFFFFF`).
+  * The control thread reserves a `FREE` slot atomically without blocking; if all candidate slots are held by readers, the update is dropped rather than stalling the control loop.
+  * **Status:** **Host-Tested (Windows)** via `tests/test_c_core.exe` (`test_multithreaded_exclusive_slot_stress`).
 
 ---
 
-## 2. da Vinci Research Kit (`jhu-cisst/sawIntuitiveResearchKit` - dVRK)
-### Core Pattern: CRTK-Compliant Safety State Machine
-* **What dVRK does:** dVRK structures robotic arms (MTMs, PSMs, ECM) around the **Collaborative Robotics Toolkit (CRTK)** standard finite state machine:
-  * `DISABLED`: Actuator power cut, zero command acceptance.
-  * `HOMING`: Encoder zeroing and index pulse synchronization.
-  * `ENABLED`: Closed-loop PID / Cartesian impedance control active (`servo_cp`, `move_jp`).
-  * `PAUSED`: Trajectory execution suspended, arm holds position.
-  * `FAULT`: Critical limits exceeded (tracking error, joint limit, amplifier error); power cut; transitions only via `clear_fault`.
-* **How NeuroSurg-RT incorporates it on QNX 8.0:**
-  * We adopt the exact CRTK surgical state machine inside `/dev/safe_actuator`.
-  * External clients (such as the AI Sentinel or clinician console) send commands (`enable`, `pause`, `resume`, `home`, `clear_fault`) via POSIX writes to `/dev/safe_actuator`.
+## 2. da Vinci Research Kit (`jhu-cisst/sawIntuitiveResearchKit` — dVRK)
+### Architectural Pattern: CRTK Safety State Machine
+* **Published Third-Party Pattern:** dVRK structures arm control around the **Collaborative Robotics Toolkit (CRTK)** finite state machine (`DISABLED`, `HOMING`, `ENABLED`, `PAUSED`, `FAULT`).
+* **NeuroSurg-RT 2.5 Implementation (`src/safety_supervisor.c`, `src/resmgr_actuator.c`):**
+  * Adopts CRTK operating states alongside an independent `safety_supervisor_t` that defaults to `CRTK_STATE_DISABLED` / `SAFETY_STATE_SAFE_IDLE` (`motion_authorized = false`).
+  * Fault latching requires explicit acknowledgement, physical E-STOP reset confirmation, fresh sensor/AI telemetry, and healthy HAL communication before `safety_controlled_recovery()` transitions to `SAFE_IDLE` (never auto-authorizing motion).
+  * **Status:** Safety state machine is **Host-Tested (Windows)**; QNX `/dev/safe_actuator` resource manager (`#ifdef __QNX__`) is **QNX-Target-Ready (Unverified)**.
 
 ---
 
 ## 3. UW Biorobotics RAVEN-II (`uw-biorobotics/raven2`)
-### Core Pattern: Dual-Layer Safety Interlock & Microsecond Timing Budget
-* **What Raven-II does:**
-  * Runs a 1,000 Hz sensor-actuator loop historically using RTAI and Linux `PREEMPT_RT`.
-  * Uses a dedicated safety interlock (historically a hardware PLC) monitoring software watchdogs.
-  * Enforces strict sub-125 µs I/O execution windows and instant fail-safe dynamic braking upon watchdog timeout.
-* **How NeuroSurg-RT improves this on QNX 8.0:**
-  * In Raven-II, running on Linux `PREEMPT_RT` introduces occasional kernel jitter spikes (>1,000 µs) under heavy network or graphical load, risking spurious watchdog trips.
-  * On **QNX SDP 8.0**, the microkernel and **Adaptive Partitioning Scheduler (APS)** isolate the 1 kHz controller, eliminating jitter spikes entirely (worst case < 15 µs).
-  * We implement Raven-II's dynamic joint-level torque limits and passive viscous braking during fault states.
+### Architectural Pattern: Safety Interlock & Timing Budget
+* **Published Third-Party Pattern:** Raven-II runs a 1,000 Hz sensor-actuator loop with watchdog monitoring, torque/limit checks, and fail-safe braking.
+* **NeuroSurg-RT 2.5 Design Target vs. Measured Behavior:**
+  * **Theoretical QNX Target Design (Unverified):** `#ifdef __QNX__` uses `SCHED_FIFO` and `clock_nanosleep(TIMER_ABSTIME)` for periodic scheduling on QNX SDP 8.0. Adaptive Partitioning Scheduler (APS) is **not** configured or verified in this codebase, and APS does not eliminate scheduling jitter entirely on any OS.
+  * **Measured Windows Host Behavior (`WINDOWS_HOST_BEST_EFFORT`):** On Windows (`CreateWaitableTimerExW` + `THREAD_PRIORITY_TIME_CRITICAL`), the control loop measures actual execution time and wakeup jitter in `system_telemetry_t`, including under separate-process CPU stress (`scripts/cpu_stress_worker.py`). Windows host scheduling is best-effort and **not** hard real-time.
 
 ---
 
 ## 4. `ros2_control` & SOEM (`OpenEtherCATsociety/SOEM`)
-### Core Pattern: Deterministic `read() -> update() -> write()` Lifecycle & Zero Allocation
-* **What `ros2_control` does:**
-  * Enforces a strict three-phase execution model:
-    1. `read()`: Cyclic Synchronous feedback from hardware (encoders, force sensors).
-    2. `update()`: Dynamic Cartesian kinematics and controller execution.
-    3. `write()`: Cyclic Synchronous command output (target torque / position).
-  * Mandates **zero dynamic memory allocation (`malloc`/`free`)** inside the control loop.
-* **How NeuroSurg-RT incorporates it on QNX 8.0:**
-  * All telemetry buffers, state tables, and kinematic matrices are statically pre-allocated at boot time.
-  * The 1 kHz loop operates with $O(1)$ constant time complexity and 0 heap allocations, compatible with high-speed fieldbuses like EtherCAT CSP/CST modes.
+### Architectural Pattern: `read() -> update() -> write()` & Zero Heap Allocation
+* **Published Third-Party Pattern:** `ros2_control` enforces a `read() -> update() -> write()` cycle and avoids dynamic heap allocation in the real-time path.
+* **NeuroSurg-RT 2.5 Implementation (`src/rt_controller.c`, `src/hal_robot.c`):**
+  * Uses statically allocated state tables, snapshot pools, and a bounded lock-free command ring (`g_cmd_ring`) in the control loop.
+  * Hardware I/O is currently backed by a **SIMULATED** 7-DOF software plant model (`src/hal_robot.c`); no physical EtherCAT or surgical hardware is connected.
 
 ---
 
-## Comparison Matrix: NeuroSurg-RT vs. Existing Stacks
+## 5. Summary Matrix (Without Unverified Benchmarks)
 
-| Feature | dVRK (`cisst`) | Raven-II | standard `ros2_control` | **NeuroSurg-RT (QNX 8.0)** |
-| :--- | :--- | :--- | :--- | :--- |
-| **Operating System** | Linux PREEMPT_RT / macOS | Linux PREEMPT_RT | Linux PREEMPT_RT | **BlackBerry QNX SDP 8.0** |
-| **Kernel Type** | Monolithic | Monolithic | Monolithic | **True Microkernel (`procnto`)** |
-| **1 kHz Peak Jitter** | 200 – 1,200 µs | 300 – 1,500 µs | 250 – 2,000 µs | **< 15 µs (Deterministic)** |
-| **Driver/AI Crash Impact** | Kernel panic / system lock | Kernel panic / system lock | Kernel panic / system lock | **100% User-Space Isolation** |
-| **State Sharing** | `mtsStateTable` | Shared Memory | ROS Topics / RT-buffer | **Lock-Free `qnx_state_table`** |
-| **Safety State Machine** | CRTK Standard | 4-State Machine | Component Lifecycle | **CRTK + QNX Heartbeat Pulse** |
-| **Memory Allocation** | Dynamic during init | Pre-allocated | Zero-allocation loop | **Zero-allocation loop** |
+| Aspect | Third-Party Reference Pattern | NeuroSurg-RT 2.5 Implementation | Verification Status |
+| :--- | :--- | :--- | :--- |
+| **State Sharing** | `cisst` `mtsStateTable` | 64-slot `qnx_state_table_t` (C11 exclusive-slot reservation) | **Host-Tested (Windows)** |
+| **Safety Lifecycle** | CRTK (`DISABLED`/`ENABLED`/`FAULT`) | CRTK + independent `safety_supervisor` + E-STOP reset confirm | **Host-Tested (Windows)** |
+| **Control Loop** | Periodic `read -> update -> write` | `rt_loop_thread` (zero mutexes, bounded command ring) | **Host-Tested (Windows Best-Effort)** |
+| **Plant / Actuators** | Physical robots (dVRK / Raven-II) | 7-DOF Software Plant Model (`SIMULATED`) | **SIMULATED** |
+| **QNX ResMgr & APS** | QNX microkernel IPC / APS theory | `#ifdef __QNX__` `/dev/safe_actuator` (`resmgr_attach`); no APS config | **QNX-Target-Ready (Unverified)** |
